@@ -244,6 +244,96 @@ function Invoke-GitCommand {
     }
 }
 
+function Enter-PatchContext {
+    param(
+        [string]$RepositoryPath,
+        [string]$CommitId,
+        [string]$BranchName,
+        [string]$ContextLabel
+    )
+
+    $state = [pscustomobject]@{
+        Changed        = $false
+        OriginalCommit = $null
+        OriginalBranch = $null
+    }
+
+    if (-not $CommitId -and -not $BranchName) { return $state }
+
+    $originalCommitOutput = Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('rev-parse', 'HEAD')
+    if ($originalCommitOutput) {
+        $state.OriginalCommit = ($originalCommitOutput | Select-Object -First 1).Trim()
+    }
+
+    try {
+        $originalBranchOutput = Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('symbolic-ref', '--quiet', '--short', 'HEAD')
+        if ($originalBranchOutput) {
+            $state.OriginalBranch = ($originalBranchOutput | Select-Object -First 1).Trim()
+        }
+    }
+    catch {
+        $state.OriginalBranch = $null
+    }
+
+    if ($CommitId) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $CommitId) | Out-Null
+            $state.Changed = $true
+            if ($ContextLabel) { Write-Verbose "Checked out commit $CommitId for $ContextLabel." }
+            return $state
+        }
+        catch {
+            Write-Warning "Unable to checkout commit '$CommitId' for ${ContextLabel}: $($_.Exception.Message)"
+        }
+    }
+
+    if ($BranchName) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $BranchName) | Out-Null
+            $state.Changed = $true
+            if ($ContextLabel) { Write-Verbose "Checked out branch $BranchName for $ContextLabel." }
+            return $state
+        }
+        catch {
+            Write-Warning "Unable to checkout branch '$BranchName' for ${ContextLabel}: $($_.Exception.Message)"
+        }
+    }
+
+    return $state
+}
+
+function Exit-PatchContext {
+    param(
+        [string]$RepositoryPath,
+        $State,
+        [string]$ContextLabel
+    )
+
+    if (-not $State -or -not $State.Changed) { return }
+
+    if ($State.OriginalBranch) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $State.OriginalBranch) | Out-Null
+            if ($ContextLabel) { Write-Verbose "Restored branch $($State.OriginalBranch) after $ContextLabel." }
+            return
+        }
+        catch {
+            throw "Failed to restore branch '$($State.OriginalBranch)' after ${ContextLabel}: $($_.Exception.Message)"
+        }
+    }
+
+    if ($State.OriginalCommit) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $State.OriginalCommit) | Out-Null
+            if ($ContextLabel) { Write-Verbose "Restored commit $($State.OriginalCommit) after $ContextLabel." }
+            return
+        }
+        catch {
+            throw "Failed to restore commit '$($State.OriginalCommit)' after ${ContextLabel}: $($_.Exception.Message)"
+        }
+    }
+}
+
 function Initialize-Repository {
     param(
         $Bundle,
@@ -377,13 +467,20 @@ function Invoke-WorkingPatchRestore {
         return [pscustomobject]@{ Applied = $false; Strategy = $null; AlreadyPresent = $false }
     }
 
-    $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $working.patchPath
-    $patchResult = Invoke-GitPatch -RepositoryPath $RepositoryPath -PatchPath $absolute -Context 'working tree patch'
+    $contextLabel = 'working tree patch'
+    $state = Enter-PatchContext -RepositoryPath $RepositoryPath -CommitId $working.commitId -BranchName $working.branchName -ContextLabel $contextLabel
+    try {
+        $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $working.patchPath
+        $patchResult = Invoke-GitPatch -RepositoryPath $RepositoryPath -PatchPath $absolute -Context $contextLabel
 
-    return [pscustomobject]@{
-        Applied        = $patchResult.Applied
-        Strategy       = if ($patchResult.AlreadyApplied) { 'existing' } else { $patchResult.Strategy }
-        AlreadyPresent = $patchResult.AlreadyApplied
+        return [pscustomobject]@{
+            Applied        = $patchResult.Applied
+            Strategy       = if ($patchResult.AlreadyApplied) { 'existing' } else { $patchResult.Strategy }
+            AlreadyPresent = $patchResult.AlreadyApplied
+        }
+    }
+    finally {
+        Exit-PatchContext -RepositoryPath $RepositoryPath -State $state -ContextLabel $contextLabel
     }
 }
 
@@ -399,7 +496,7 @@ function Restore-FileCategory {
     $sourceRoot = Join-Path -Path $BundlePath -ChildPath "files/$Category"
     if (-not (Test-Path -LiteralPath $sourceRoot)) { return 0 }
 
-    $items = Get-ChildItem -Path $sourceRoot -Recurse -File -ErrorAction SilentlyContinue
+    $items = @(Get-ChildItem -Path $sourceRoot -Recurse -File -ErrorAction SilentlyContinue)
     if (-not $items) { return 0 }
 
     foreach ($item in $items) {
@@ -611,6 +708,8 @@ function Invoke-StashRestore {
         foreach ($stash in $ordered) {
             $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $stash.patchPath
             $snapshot = $null
+            $contextLabel = "stash '$($stash.patchPath)'"
+            $state = Enter-PatchContext -RepositoryPath $RepositoryPath -CommitId $stash.commitId -BranchName $stash.branchName -ContextLabel $contextLabel
 
             try {
                 $patchResult = Invoke-GitPatch -RepositoryPath $RepositoryPath -PatchPath $absolute -Context "stash patch '$($stash.patchPath)'"
@@ -630,6 +729,7 @@ function Invoke-StashRestore {
             }
             finally {
                 if ($snapshot) { Restore-GitTimestampEnvironment -Snapshot $snapshot }
+                Exit-PatchContext -RepositoryPath $RepositoryPath -State $state -ContextLabel $contextLabel
             }
         }
     }
@@ -721,6 +821,18 @@ function Invoke-BundleImport {
             if ($backupPath) { $logFanout.Add("Backup created at $backupPath") }
         }
 
+        if (-not $SkipStashes) {
+            $stashResult = Invoke-StashRestore -RepositoryPath $repoPath -Bundle $Bundle
+            if ($stashResult -is [System.Array]) {
+                $stashResult = $stashResult | Select-Object -Last 1
+            }
+            $stashesRestored = $stashResult.Restored
+            if ($stashesRestored -gt 0) { $logFanout.Add("Stashes recreated: $stashesRestored") }
+            foreach ($failure in $stashResult.Failures) {
+                $logFanout.Add("Warning: $failure")
+            }
+        }
+
         if (-not $SkipWorkingTree) {
             $patchResult = Invoke-WorkingPatchRestore -RepositoryPath $repoPath -Bundle $Bundle
             if ($patchResult.Applied) {
@@ -738,18 +850,6 @@ function Invoke-BundleImport {
             $filesRestored += Restore-FileCategory -RepositoryPath $repoPath -BundlePath $Bundle.BundlePath -Category 'untracked' -LogEntries $logFanout -RollingLog $fileRollingLog
             $filesRestored += Restore-FileCategory -RepositoryPath $repoPath -BundlePath $Bundle.BundlePath -Category 'ignored' -LogEntries $logFanout -RollingLog $fileRollingLog
             if ($filesRestored -gt 0) { $logFanout.Add("Files restored: $filesRestored") }
-        }
-
-        if (-not $SkipStashes) {
-            $stashResult = Invoke-StashRestore -RepositoryPath $repoPath -Bundle $Bundle
-            if ($stashResult -is [System.Array]) {
-                $stashResult = $stashResult | Select-Object -Last 1
-            }
-            $stashesRestored = $stashResult.Restored
-            if ($stashesRestored -gt 0) { $logFanout.Add("Stashes recreated: $stashesRestored") }
-            foreach ($failure in $stashResult.Failures) {
-                $logFanout.Add("Warning: $failure")
-            }
         }
 
         $logFanout.Add("Import finished at $(Get-Date -Format o)")

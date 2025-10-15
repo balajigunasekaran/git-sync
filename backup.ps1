@@ -156,8 +156,17 @@ function Export-Stashes {
         $safeName = ($record.Identifier -replace '[{}:@]', '_')
         $relativePath = Join-Path -Path $relativeFolder -ChildPath "$safeName.patch"
         $absolutePath = Join-Path -Path $PatchRoot -ChildPath $relativePath
+        $branchName = $null
+        if ($record.Message -match '^(?:WIP on|On)\s+([^:]+):') {
+            $branchName = $Matches[1].Trim()
+        }
+        $baseCommit = $null
         Push-Location -LiteralPath $RepositoryPath
         try {
+            $commitOutput = git rev-parse "$($record.Identifier)^1"
+            if ($LASTEXITCODE -eq 0 -and $commitOutput) {
+                $baseCommit = ($commitOutput | Select-Object -First 1).Trim()
+            }
             git stash show --patch --include-untracked $record.Identifier | Out-File -Encoding ascii -FilePath $absolutePath
             if ($LASTEXITCODE -ne 0) { throw "Failed to export stash $($record.Identifier)." }
         }
@@ -169,13 +178,20 @@ function Export-Stashes {
             createdOn  = $record.CreatedOn
             message    = $record.Message
             patchPath  = $relativePath
+            branchName = $branchName
+            commitId   = $baseCommit
         }
     }
     return $exported
 }
 
 function Export-WorkingTreePatch {
-    param([string]$RepositoryPath, [string]$PatchRoot)
+    param(
+        [string]$RepositoryPath,
+        [string]$PatchRoot,
+        [string]$BranchName,
+        [string]$CommitId
+    )
 
     $diff = Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('diff', '--binary', 'HEAD')
     if (-not $diff) { return $null }
@@ -186,7 +202,11 @@ function Export-WorkingTreePatch {
 
     $diff | Out-File -Encoding ascii -FilePath $absolutePath
 
-    return $relativePath
+    return [pscustomobject]@{
+        patchPath  = $relativePath
+        branchName = $BranchName
+        commitId   = $CommitId
+    }
 }
 
 function Get-RelativePaths {
@@ -553,7 +573,7 @@ function New-ExportMetadata {
     param(
         $Context,
         $Stashes,
-        [string]$WorkingPatch,
+        $WorkingPatch,
         [string[]]$Untracked,
         [string[]]$Ignored
     )
@@ -565,11 +585,14 @@ function New-ExportMetadata {
         remoteName     = $Context.Remote
         defaultBranch  = $Context.DefaultBranch
         headCommit     = $Context.HeadCommit
-    currentBranch  = $Context.CurrentBranch
+        currentBranch  = $Context.CurrentBranch
         exportedOnUtc  = (Get-Date).ToUniversalTime().ToString('o')
         gitStatus      = $Context.Status
         stashes        = $Stashes
-        workingTree    = if ($WorkingPatch) { @{ patchPath = $WorkingPatch } } else { $null }
+        workingTree    = if ($WorkingPatch) {
+            @{ patchPath = $WorkingPatch.patchPath; branchName = $WorkingPatch.branchName; commitId = $WorkingPatch.commitId }
+        }
+        else { $null }
         files          = @{ untracked = $Untracked; ignored = $Ignored }
     }
 }
@@ -613,9 +636,9 @@ function Export-RepositoryState {
     }
     Write-Host "  Stashes exported: $($stashes.Count)"
 
-    $workingPatch = Export-WorkingTreePatch -RepositoryPath $Context.Path -PatchRoot $targetFolder
+    $workingPatch = Export-WorkingTreePatch -RepositoryPath $Context.Path -PatchRoot $targetFolder -BranchName $Context.CurrentBranch -CommitId $Context.HeadCommit
     if ($workingPatch) {
-        $log.WriteLine("Working tree patch captured at $workingPatch")
+        $log.WriteLine("Working tree patch captured at $($workingPatch.patchPath)")
     }
     else {
         $log.WriteLine('Working tree had no changes.')
