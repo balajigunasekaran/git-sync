@@ -2,3 +2,4 @@ output/
 **/logs/
 **/*.tmp
 **/*.bak
+restore-targets/
