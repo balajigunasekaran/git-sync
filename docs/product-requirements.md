@@ -37,11 +37,11 @@ Developers need an automated way to export these states and rehydrate them on a 
    - Verify each path is a Git repository; fail fast with actionable errors.
 
 2. **State Capture (Export)**
-   - Persist repo metadata: `origin` URL (configurable remote), default branch, HEAD commit hash, local path.
+   - Persist repo metadata: `origin` URL (configurable remote), default branch, current branch, HEAD commit hash, local path.
    - Export stash list as patch files (include untracked data).
    - Export current working tree diff as patch.
    - Copy untracked and ignored files into archive preserving relative paths.
-   - Allow configurable output root; default to current directory.
+   - Allow configurable export root; default to current directory.
    - Timestamped backups for re-runs to avoid data loss.
 
 3. **State Restore (Import)**
@@ -56,14 +56,13 @@ Developers need an automated way to export these states and rehydrate them on a 
    - Batch operations over a list of repositories.
    - Produce summary report per repo indicating success/fail for each step.
 
-5. **Safety & Logging**
-   - Dry-run mode for both export and import.
+6. **Safety & Logging**
    - Detailed logs (console + optional file) capturing Git output and decisions.
    - Backup of target repo directory prior to destructive actions during import.
 
-6. **Configuration**
-   - Central config file (JSON or PowerShell data file) to set defaults (output directory, remote name, backup strategy).
-   - Allow per-run overrides via parameters.
+6. **Parameterization**
+   - Provide explicit command-line switches for export root, remote name, skip flags, and archival behavior.
+   - Persist source-of-truth values (e.g., original repository path, mirror hints) inside `metadata.json` for reuse during restore.
 
 7. **Packaging**
    - Exported bundle structure standardized:

@@ -3,105 +3,65 @@
 param(
     [Parameter(ValueFromPipeline = $true, ValueFromPipelineByPropertyName = $true)]
     [string[]]$RepositoryPath,
-    [string]$OutputRoot,
+    [string]$ExportRoot,
     [string]$RemoteName,
-    [string]$ConfigPath,
-    [switch]$DryRun,
     [switch]$ExcludeUntracked,
     [switch]$ExcludeIgnored,
-    [string[]]$IgnoredIncludePattern
+    [string[]]$IgnoredIncludePattern,
+    [switch]$ArchiveExisting
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Read-Config {
-    param([string]$Path)
-
-    if (-not $Path) { return @{} }
-    if (-not (Test-Path -LiteralPath $Path)) { throw "Configuration file not found at '$Path'." }
-
-    $raw = Get-Content -LiteralPath $Path -Raw
-    switch ([System.IO.Path]::GetExtension($Path).ToLowerInvariant()) {
-        '.json' { return $raw | ConvertFrom-Json -Depth 12 }
-        '.psd1' { return Invoke-Expression $raw }
-        default { throw "Unsupported configuration format '$Path'." }
-    }
-}
-
-function Get-ConfigValue {
-    param($Config, [string]$Name)
-
-    if (-not $Config) { return $null }
-    if ($Config -is [System.Collections.IDictionary]) {
-        if ($Config.Contains($Name)) { return $Config[$Name] }
-        return $null
-    }
-
-    $property = $Config.PSObject.Properties | Where-Object { $_.Name -eq $Name }
-    if ($property) { return $property.Value }
-    return $null
-}
-
 function Resolve-Settings {
     param(
-        $Config,
         [string[]]$CliRepositories,
-        [string]$CliOutputRoot,
+        [string]$CliExportRoot,
         [string]$CliRemoteName,
         [switch]$CliExcludeUntracked,
         [switch]$CliExcludeIgnored,
-        [string[]]$CliIgnoredIncludePattern
+        [string[]]$CliIgnoredIncludePattern,
+        [switch]$CliArchiveExisting
     )
 
     $repositories = @()
-    $configRepositories = Get-ConfigValue -Config $Config -Name 'repositories'
     if ($CliRepositories) { $repositories += $CliRepositories }
-    elseif ($configRepositories) { $repositories += $configRepositories }
     if (-not $repositories) { throw 'At least one repository path must be provided.' }
 
-    $configOutputRoot = Get-ConfigValue -Config $Config -Name 'outputRoot'
-    $outputRoot = if ($CliOutputRoot) { $CliOutputRoot }
-    elseif ($configOutputRoot) { $configOutputRoot }
+    $exportRoot = if ($CliExportRoot) { $CliExportRoot }
     else { Join-Path -Path (Get-Location).Path -ChildPath 'output' }
 
-    $configRemoteName = Get-ConfigValue -Config $Config -Name 'remoteName'
     $remoteName = if ($CliRemoteName) { $CliRemoteName }
-        elseif ($configRemoteName) { $configRemoteName }
         else { 'origin' }
 
-    $configIncludeUntracked = Get-ConfigValue -Config $Config -Name 'includeUntrackedFiles'
-    $includeUntracked = if ($CliExcludeUntracked.IsPresent) { -not $CliExcludeUntracked }
-        elseif ($null -ne $configIncludeUntracked) { [bool]$configIncludeUntracked }
-        else { $true }
+    $includeUntracked = -not $CliExcludeUntracked.IsPresent
 
-    $configIncludeIgnored = Get-ConfigValue -Config $Config -Name 'includeIgnoredFiles'
-    $includeIgnored = if ($CliExcludeIgnored.IsPresent) { -not $CliExcludeIgnored }
-        elseif ($null -ne $configIncludeIgnored) { [bool]$configIncludeIgnored }
-        else { $true }
+    $includeIgnored = -not $CliExcludeIgnored.IsPresent
 
-    $configIgnoredIncludes = Get-ConfigValue -Config $Config -Name 'ignoredIncludePatterns'
     $ignoredIncludePatterns = if ($CliIgnoredIncludePattern) { $CliIgnoredIncludePattern }
-        elseif ($configIgnoredIncludes) { $configIgnoredIncludes }
         else { @() }
+
+    $archiveExisting = $CliArchiveExisting.IsPresent
 
     return [pscustomobject]@{
         Repositories            = $repositories
-        OutputRoot              = [System.IO.Path]::GetFullPath($outputRoot)
+        ExportRoot              = [System.IO.Path]::GetFullPath($exportRoot)
         RemoteName              = $remoteName
         IncludeUntracked        = $includeUntracked
         IncludeIgnored          = $includeIgnored
         IgnoredIncludePatterns  = @($ignoredIncludePatterns)
+        ArchiveExisting         = $archiveExisting
     }
 }
 
 function Initialize-Directory {
-    param([string]$Path, [switch]$IsDryRun)
+    param([string]$Path)
 
-    if ($IsDryRun) { return $Path }
     if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+        [System.IO.Directory]::CreateDirectory($Path) | Out-Null
     }
+
     return (Resolve-Path -LiteralPath $Path).Path
 }
 
@@ -134,6 +94,17 @@ function Get-RepositoryContext {
     $headCommit = Invoke-GitCommand -RepositoryPath $resolved -Arguments @('rev-parse', 'HEAD')
     $status = Invoke-GitCommand -RepositoryPath $resolved -Arguments @('status', '--branch', '--short')
 
+    $currentBranch = $null
+    if ($status) {
+        $branchLine = $status | Select-Object -First 1
+        if ($branchLine -and ($branchLine -match '^##\s+([^\.]+)')) {
+            $candidate = $Matches[1].Trim()
+            if ($candidate -and -not ($candidate -like 'HEAD*')) {
+                $currentBranch = $candidate
+            }
+        }
+    }
+
     return [pscustomobject]@{
         Name          = $name
         Path          = $resolved
@@ -141,6 +112,7 @@ function Get-RepositoryContext {
         RemoteUrl     = $remoteUrl
         DefaultBranch = $defaultBranch
         HeadCommit    = $headCommit
+        CurrentBranch = $currentBranch
         Status        = $status -join [Environment]::NewLine
     }
 }
@@ -169,8 +141,7 @@ function Get-StashRecords {
 function Export-Stashes {
     param(
         [string]$RepositoryPath,
-        [string]$PatchRoot,
-        [switch]$IsDryRun
+        [string]$PatchRoot
     )
 
     $records = Get-StashRecords -RepositoryPath $RepositoryPath
@@ -178,22 +149,20 @@ function Export-Stashes {
 
     $relativeFolder = Join-Path -Path 'patches' -ChildPath 'stashes'
     $targetFolder = Join-Path -Path $PatchRoot -ChildPath $relativeFolder
-    Initialize-Directory -Path $targetFolder -IsDryRun:$IsDryRun | Out-Null
+    Initialize-Directory -Path $targetFolder | Out-Null
 
     $exported = @()
     foreach ($record in $records | Sort-Object Index -Descending) {
         $safeName = ($record.Identifier -replace '[{}:@]', '_')
         $relativePath = Join-Path -Path $relativeFolder -ChildPath "$safeName.patch"
         $absolutePath = Join-Path -Path $PatchRoot -ChildPath $relativePath
-        if (-not $IsDryRun) {
-            Push-Location -LiteralPath $RepositoryPath
-            try {
-                git stash show --patch --include-untracked $record.Identifier | Out-File -Encoding ascii -FilePath $absolutePath
-                if ($LASTEXITCODE -ne 0) { throw "Failed to export stash $($record.Identifier)." }
-            }
-            finally {
-                Pop-Location
-            }
+        Push-Location -LiteralPath $RepositoryPath
+        try {
+            git stash show --patch --include-untracked $record.Identifier | Out-File -Encoding ascii -FilePath $absolutePath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to export stash $($record.Identifier)." }
+        }
+        finally {
+            Pop-Location
         }
         $exported += [pscustomobject]@{
             identifier = $record.Identifier
@@ -206,18 +175,16 @@ function Export-Stashes {
 }
 
 function Export-WorkingTreePatch {
-    param([string]$RepositoryPath, [string]$PatchRoot, [switch]$IsDryRun)
+    param([string]$RepositoryPath, [string]$PatchRoot)
 
     $diff = Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('diff', '--binary', 'HEAD')
     if (-not $diff) { return $null }
 
     $relativePath = 'patches/working-tree.patch'
     $absolutePath = Join-Path -Path $PatchRoot -ChildPath $relativePath
-    Initialize-Directory -Path (Split-Path -Path $absolutePath -Parent) -IsDryRun:$IsDryRun | Out-Null
+    Initialize-Directory -Path (Split-Path -Path $absolutePath -Parent) | Out-Null
 
-    if (-not $IsDryRun) {
-        $diff | Out-File -Encoding ascii -FilePath $absolutePath
-    }
+    $diff | Out-File -Encoding ascii -FilePath $absolutePath
 
     return $relativePath
 }
@@ -233,7 +200,6 @@ function Copy-RepositoryItems {
         [string]$RepositoryPath,
         [string[]]$RelativePaths,
         [string]$DestinationRoot,
-        [switch]$IsDryRun,
         $RollingLog,
         $LogWriter
     )
@@ -244,10 +210,8 @@ function Copy-RepositoryItems {
     foreach ($relative in $RelativePaths) {
         $source = Join-Path -Path $RepositoryPath -ChildPath $relative
         $target = Join-Path -Path $DestinationRoot -ChildPath $relative
-        Initialize-Directory -Path (Split-Path -Path $target -Parent) -IsDryRun:$IsDryRun | Out-Null
-        if (-not $IsDryRun) {
-            Copy-Item -LiteralPath $source -Destination $target -Force -Recurse
-        }
+        Initialize-Directory -Path (Split-Path -Path $target -Parent) | Out-Null
+        Copy-Item -LiteralPath $source -Destination $target -Force -Recurse
         $count++
 
         if ($LogWriter -and $LogWriter.PSObject.Methods.Match('WriteLine').Count -gt 0) {
@@ -350,16 +314,13 @@ function Show-RollingLog {
 }
 
 function Start-ExportLog {
-    param([string]$Destination, [switch]$IsDryRun)
+    param([string]$Destination)
 
     $logFolder = Join-Path -Path $Destination -ChildPath 'logs'
-    Initialize-Directory -Path $logFolder -IsDryRun:$IsDryRun | Out-Null
+    Initialize-Directory -Path $logFolder | Out-Null
     $logPath = Join-Path -Path $logFolder -ChildPath 'export.log'
 
-    $stream = $null
-    if (-not $IsDryRun) {
-        $stream = New-Object System.IO.StreamWriter($logPath, $false, [System.Text.Encoding]::ASCII)
-    }
+    $stream = New-Object System.IO.StreamWriter($logPath, $false, [System.Text.Encoding]::ASCII)
 
     $log = [pscustomobject]@{
         Path   = $logPath
@@ -385,74 +346,274 @@ function Start-ExportLog {
 }
 
 function Write-Metadata {
-    param([string]$Destination, $Metadata, [switch]$IsDryRun)
+    param([string]$Destination, $Metadata)
 
     $path = Join-Path -Path $Destination -ChildPath 'metadata.json'
-    if ($IsDryRun) { return $path }
     $Metadata | ConvertTo-Json -Depth 12 | Out-File -Encoding ascii -FilePath $path
     return (Resolve-Path -LiteralPath $path).Path
 }
 
 function Write-FailureLog {
     param(
-        [string]$OutputRoot,
+        [string]$ExportRoot,
         [string]$RepositoryPath,
         [string]$ExistingLogPath,
-        [string]$ErrorMessage,
-        [switch]$IsDryRun
+        [string]$ErrorMessage
     )
 
     $repoName = Split-Path -Path $RepositoryPath -Leaf
     $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $failureRoot = Join-Path -Path $OutputRoot -ChildPath '_failures'
+    $failureRoot = Join-Path -Path $ExportRoot -ChildPath '_failures'
     $target = Join-Path -Path $failureRoot -ChildPath "$repoName-$timestamp"
-    Initialize-Directory -Path $target -IsDryRun:$IsDryRun | Out-Null
+    Initialize-Directory -Path $target | Out-Null
     $logPath = Join-Path -Path $target -ChildPath 'export.log'
-    if (-not $IsDryRun) {
-        if ($ExistingLogPath -and (Test-Path -LiteralPath $ExistingLogPath)) {
-            Copy-Item -LiteralPath $ExistingLogPath -Destination $logPath -Force
-            Add-Content -LiteralPath $logPath -Value "ERROR: $ErrorMessage" -Encoding Ascii
-        }
-        else {
-            "ERROR: $ErrorMessage" | Out-File -Encoding ascii -FilePath $logPath
-        }
+    if ($ExistingLogPath -and (Test-Path -LiteralPath $ExistingLogPath)) {
+        Copy-Item -LiteralPath $ExistingLogPath -Destination $logPath -Force
+        Add-Content -LiteralPath $logPath -Value "ERROR: $ErrorMessage" -Encoding Ascii
+    }
+    else {
+        "ERROR: $ErrorMessage" | Out-File -Encoding ascii -FilePath $logPath
     }
     return $logPath
+}
+
+function Get-ArchiveTimestampFromMetadata {
+    param([string]$SourcePath)
+
+    $metadataPath = Join-Path -Path $SourcePath -ChildPath 'metadata.json'
+    if (-not (Test-Path -LiteralPath $metadataPath)) { return $null }
+
+    try {
+        $raw = Get-Content -LiteralPath $metadataPath -Raw
+        $metadata = $raw | ConvertFrom-Json -Depth 12
+        $exportedOnUtc = $metadata.exportedOnUtc
+        if ([string]::IsNullOrWhiteSpace($exportedOnUtc)) { return $null }
+
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        $parsedUtc = [DateTime]::Parse($exportedOnUtc, [System.Globalization.CultureInfo]::InvariantCulture, $styles)
+        return $parsedUtc.ToLocalTime()
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-ArchiveLabel {
+    param([string]$SourcePath)
+
+    $timestamp = Get-ArchiveTimestampFromMetadata -SourcePath $SourcePath
+    if ($timestamp) { return $timestamp.ToString('yyyyMMdd-HHmmss') }
+    return (Get-Date).ToString('yyyyMMdd-HHmmss')
+}
+
+function Get-AvailableArchivePath {
+    param(
+        [string]$ArchiveRoot,
+        [string]$BaseName
+    )
+
+    $candidatePath = Join-Path -Path $ArchiveRoot -ChildPath $BaseName
+    $index = 1
+
+    while (Test-Path -LiteralPath $candidatePath) {
+        $candidatePath = Join-Path -Path $ArchiveRoot -ChildPath ("$BaseName-$index")
+        $index++
+    }
+
+    return $candidatePath
+}
+
+function Save-RepositoryArchive {
+    param(
+        [string]$SourcePath,
+        [string]$ExportRoot,
+        [string]$RepositoryName
+    )
+
+    if (-not (Test-Path -LiteralPath $SourcePath)) { return $null }
+
+    $archiveRoot = Join-Path -Path $ExportRoot -ChildPath '_archives'
+    $repoArchiveRoot = Join-Path -Path $archiveRoot -ChildPath $RepositoryName
+    Initialize-Directory -Path $repoArchiveRoot | Out-Null
+
+    $archiveLabel = Get-ArchiveLabel -SourcePath $SourcePath
+    $targetPath = Get-AvailableArchivePath -ArchiveRoot $repoArchiveRoot -BaseName $archiveLabel
+
+    Move-Item -LiteralPath $SourcePath -Destination $targetPath -Force
+
+    return $targetPath
+}
+
+function Initialize-ExportDestination {
+    param(
+        $Context,
+        [string]$ExportRoot,
+        [bool]$ArchiveExisting
+    )
+
+    $repoRoot = Join-Path -Path $ExportRoot -ChildPath $Context.Name
+    $targetFolder = $repoRoot
+    $archivedPath = $null
+    $clearedExisting = $false
+
+    if (Test-Path -LiteralPath $targetFolder) {
+        if ($ArchiveExisting) {
+            Write-Host '  Archiving previous export...'
+            $archivedPath = Save-RepositoryArchive -SourcePath $targetFolder -ExportRoot $ExportRoot -RepositoryName $Context.Name
+            Write-Host "  Existing export archived to $archivedPath"
+        }
+        else {
+            Write-Host '  Clearing previous export...'
+            Remove-Item -LiteralPath $targetFolder -Recurse -Force
+            Write-Host '  Previous export removed.'
+            $clearedExisting = $true
+        }
+    }
+
+    $resolvedTarget = Initialize-Directory -Path $targetFolder
+
+    return [pscustomobject]@{
+        TargetPath      = $resolvedTarget
+        ArchivedPath    = $archivedPath
+        ClearedExisting = $clearedExisting
+    }
+}
+
+function Export-UntrackedFiles {
+    param(
+        $Context,
+        [string]$TargetFolder,
+        [bool]$IncludeUntracked,
+        $Log
+    )
+
+    if (-not $IncludeUntracked) { return @() }
+
+    Write-Host '  Collecting untracked files...'
+    $untracked = Get-RelativePaths -RepositoryPath $Context.Path -Arguments @('ls-files', '--others', '--exclude-standard')
+    $Log.WriteLine("Untracked candidate count: $(@($untracked).Count)")
+
+    if ($untracked) {
+        $destination = Join-Path -Path $TargetFolder -ChildPath 'files/untracked'
+        Initialize-Directory -Path $destination | Out-Null
+        $copied = Copy-RepositoryItems -RepositoryPath $Context.Path -RelativePaths $untracked -DestinationRoot $destination -LogWriter $Log
+        $Log.WriteLine("Untracked files copied: $copied")
+        Write-Host "  Untracked files copied: $copied"
+    }
+    else {
+        $Log.WriteLine('No untracked files detected.')
+        Write-Host '  No untracked files detected.'
+    }
+
+    return @($untracked | Where-Object { $_ })
+}
+
+function Export-IgnoredFiles {
+    param(
+        $Context,
+        [string]$TargetFolder,
+        [bool]$IncludeIgnored,
+        [string[]]$IncludePatterns,
+        $Log
+    )
+
+    if (-not $IncludeIgnored) { return @() }
+
+    Write-Host '  Selecting ignored files for include patterns...'
+    $ignoredAll = Get-RelativePaths -RepositoryPath $Context.Path -Arguments @('ls-files', '--others', '-i', '--exclude-standard')
+    $Log.WriteLine("Ignored candidate count: $(@($ignoredAll).Count)")
+    if ($IncludePatterns -and $IncludePatterns.Count -gt 0) {
+        $Log.WriteLine("Ignored include patterns: $($IncludePatterns -join ', ')")
+    }
+    else {
+        $Log.WriteLine('Ignored include patterns: <none specified>')
+    }
+
+    $ignored = Select-FilteredPaths -Paths $ignoredAll -IncludePatterns $IncludePatterns
+    $Log.WriteLine("Ignored after filtering: $(@($ignored).Count)")
+
+    if ($ignored) {
+        $destination = Join-Path -Path $TargetFolder -ChildPath 'files/ignored'
+        Initialize-Directory -Path $destination | Out-Null
+        Write-Host '  Exporting included files...'
+        $rollingLog = New-RollingLogDisplay -Label 'Exported files' -MaxEntries 5
+        $copied = Copy-RepositoryItems -RepositoryPath $Context.Path -RelativePaths $ignored -DestinationRoot $destination -RollingLog $rollingLog -LogWriter $Log
+        $Log.WriteLine("Ignored files copied: $copied")
+        Write-Host "  Ignored files copied: $copied"
+    }
+    else {
+        $Log.WriteLine('No ignored files detected.')
+        Write-Host '  No ignored files matched include patterns.'
+    }
+
+    return @($ignored | Where-Object { $_ })
+}
+
+function New-ExportMetadata {
+    param(
+        $Context,
+        $Stashes,
+        [string]$WorkingPatch,
+        [string[]]$Untracked,
+        [string[]]$Ignored
+    )
+
+    return [pscustomobject]@{
+        repositoryName = $Context.Name
+        repositoryUrl  = $Context.RemoteUrl
+        repositoryPath = $Context.Path
+        remoteName     = $Context.Remote
+        defaultBranch  = $Context.DefaultBranch
+        headCommit     = $Context.HeadCommit
+    currentBranch  = $Context.CurrentBranch
+        exportedOnUtc  = (Get-Date).ToUniversalTime().ToString('o')
+        gitStatus      = $Context.Status
+        stashes        = $Stashes
+        workingTree    = if ($WorkingPatch) { @{ patchPath = $WorkingPatch } } else { $null }
+        files          = @{ untracked = $Untracked; ignored = $Ignored }
+    }
 }
 
 function Export-RepositoryState {
     param(
         $Context,
-        [string]$OutputRoot,
+        [string]$ExportRoot,
         [bool]$IncludeUntracked,
         [bool]$IncludeIgnored,
         [string[]]$IgnoredIncludePatterns,
         $LogWriter,
-        [switch]$IsDryRun
+        [bool]$ArchiveExisting
     )
 
-    $repoRoot = Join-Path -Path $OutputRoot -ChildPath $Context.Name
-    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $targetFolder = Join-Path -Path $repoRoot -ChildPath $timestamp
-    Initialize-Directory -Path $targetFolder -IsDryRun:$IsDryRun | Out-Null
+    $destination = Initialize-ExportDestination -Context $Context -ExportRoot $ExportRoot -ArchiveExisting:$ArchiveExisting
+    $targetFolder = $destination.TargetPath
+    $archivedPath = $destination.ArchivedPath
+    $clearedExisting = $destination.ClearedExisting
 
     $log = $LogWriter
     if (-not $log) {
-        $log = Start-ExportLog -Destination $targetFolder -IsDryRun:$IsDryRun
+    $log = Start-ExportLog -Destination $targetFolder
+    }
+
+    if ($archivedPath) {
+        $log.WriteLine("Previous export archived to $archivedPath")
+    }
+    elseif ($clearedExisting) {
+            $log.WriteLine('Existing export removed before new export.')
     }
 
     $log.WriteLine("Export started at $(Get-Date -Format o)")
     $log.WriteLine("Source: $($Context.Path)")
     Write-Host "  Exporting stashes..."
 
-    $stashes = Export-Stashes -RepositoryPath $Context.Path -PatchRoot $targetFolder -IsDryRun:$IsDryRun
+    $stashes = @(Export-Stashes -RepositoryPath $Context.Path -PatchRoot $targetFolder)
     $log.WriteLine("Stashes exported: $($stashes.Count)")
     foreach ($stash in $stashes) {
         $log.WriteLine("  STASH PATCH: $($stash.identifier) -> $($stash.patchPath)")
     }
     Write-Host "  Stashes exported: $($stashes.Count)"
 
-    $workingPatch = Export-WorkingTreePatch -RepositoryPath $Context.Path -PatchRoot $targetFolder -IsDryRun:$IsDryRun
+    $workingPatch = Export-WorkingTreePatch -RepositoryPath $Context.Path -PatchRoot $targetFolder
     if ($workingPatch) {
         $log.WriteLine("Working tree patch captured at $workingPatch")
     }
@@ -461,79 +622,22 @@ function Export-RepositoryState {
     }
     Write-Host ($workingPatch ? "  Working tree patch captured." : "  Working tree had no changes.")
 
-    $untracked = @()
-    if ($IncludeUntracked) {
-        Write-Host "  Collecting untracked files..."
-        $untracked = Get-RelativePaths -RepositoryPath $Context.Path -Arguments @('ls-files', '--others', '--exclude-standard')
-        $log.WriteLine("Untracked candidate count: $(@($untracked).Count)")
-        if ($untracked) {
-            $destination = Join-Path -Path $targetFolder -ChildPath 'files/untracked'
-            Initialize-Directory -Path $destination -IsDryRun:$IsDryRun | Out-Null
-            $copied = Copy-RepositoryItems -RepositoryPath $Context.Path -RelativePaths $untracked -DestinationRoot $destination -IsDryRun:$IsDryRun -LogWriter $log
-            $log.WriteLine("Untracked files copied: $copied")
-            Write-Host "  Untracked files copied: $copied"
-        }
-        else {
-            $log.WriteLine('No untracked files detected.')
-            Write-Host "  No untracked files detected."
-        }
-    }
-    $untracked = @($untracked | Where-Object { $_ })
+    $untracked = @(Export-UntrackedFiles -Context $Context -TargetFolder $targetFolder -IncludeUntracked:$IncludeUntracked -Log $log)
+    $ignored = @(Export-IgnoredFiles -Context $Context -TargetFolder $targetFolder -IncludeIgnored:$IncludeIgnored -IncludePatterns $IgnoredIncludePatterns -Log $log)
 
-    $ignored = @()
-    if ($IncludeIgnored) {
-        Write-Host "  Selecting ignored files for include patterns..."
-        $ignoredAll = Get-RelativePaths -RepositoryPath $Context.Path -Arguments @('ls-files', '--others', '-i', '--exclude-standard')
-        $log.WriteLine("Ignored candidate count: $(@($ignoredAll).Count)")
-        if ($IgnoredIncludePatterns -and $IgnoredIncludePatterns.Count -gt 0) {
-            $log.WriteLine("Ignored include patterns: $($IgnoredIncludePatterns -join ', ')")
-        }
-        else {
-            $log.WriteLine('Ignored include patterns: <none specified>')
-        }
-        $ignored = Select-FilteredPaths -Paths $ignoredAll -IncludePatterns $IgnoredIncludePatterns
-        $log.WriteLine("Ignored after filtering: $(@($ignored).Count)")
-        if ($ignored) {
-            $destination = Join-Path -Path $targetFolder -ChildPath 'files/ignored'
-            Initialize-Directory -Path $destination -IsDryRun:$IsDryRun | Out-Null
-            Write-Host "  Exporting included files..."
-            $includedLog = New-RollingLogDisplay -Label 'Exported files' -MaxEntries 5
-            $copied = Copy-RepositoryItems -RepositoryPath $Context.Path -RelativePaths $ignored -DestinationRoot $destination -IsDryRun:$IsDryRun -RollingLog $includedLog -LogWriter $log
-            $log.WriteLine("Ignored files copied: $copied")
-            Write-Host "  Ignored files copied: $copied"
-        }
-        else {
-            $log.WriteLine('No ignored files detected.')
-            Write-Host "  No ignored files matched include patterns."
-        }
-    }
-    $ignored = @($ignored | Where-Object { $_ })
-
-    $metadata = [pscustomobject]@{
-        repositoryName = $Context.Name
-        repositoryUrl  = $Context.RemoteUrl
-        repositoryPath = $Context.Path
-        remoteName     = $Context.Remote
-        defaultBranch  = $Context.DefaultBranch
-        headCommit     = $Context.HeadCommit
-        exportedOnUtc  = (Get-Date).ToUniversalTime().ToString('o')
-        gitStatus      = $Context.Status
-        stashes        = $stashes
-        workingTree    = if ($workingPatch) { @{ patchPath = $workingPatch } } else { $null }
-        files          = @{ untracked = $untracked; ignored = $ignored }
-    }
+    $metadata = New-ExportMetadata -Context $Context -Stashes $stashes -WorkingPatch $workingPatch -Untracked $untracked -Ignored $ignored
 
     $metadataPath = $null
     $logPath = $null
     try {
-        $metadataPath = Write-Metadata -Destination $targetFolder -Metadata $metadata -IsDryRun:$IsDryRun
+    $metadataPath = Write-Metadata -Destination $targetFolder -Metadata $metadata
         $log.WriteLine("Metadata saved to $metadataPath")
         $logPath = $log.Path
         Write-Host "  Metadata and logs saved."
 
         return [pscustomobject]@{
             Repository   = $Context.Name
-            OutputFolder = $targetFolder
+            ExportFolder = $targetFolder
             MetadataPath = $metadataPath
             LogPath      = $logPath
             Stashes      = $stashes.Count
@@ -556,20 +660,19 @@ function Export-RepositoryState {
     }
 }
 
-$config = Read-Config -Path $ConfigPath
-$settings = Resolve-Settings -Config $config -CliRepositories $RepositoryPath -CliOutputRoot $OutputRoot -CliRemoteName $RemoteName -CliExcludeUntracked:$ExcludeUntracked -CliExcludeIgnored:$ExcludeIgnored -CliIgnoredIncludePattern $IgnoredIncludePattern
+$settings = Resolve-Settings -CliRepositories $RepositoryPath -CliExportRoot $ExportRoot -CliRemoteName $RemoteName -CliExcludeUntracked:$ExcludeUntracked -CliExcludeIgnored:$ExcludeIgnored -CliIgnoredIncludePattern $IgnoredIncludePattern -CliArchiveExisting:$ArchiveExisting
 
-Initialize-Directory -Path $settings.OutputRoot -IsDryRun:$DryRun | Out-Null
+Initialize-Directory -Path $settings.ExportRoot | Out-Null
 
 $reports = @()
 foreach ($repo in $settings.Repositories) {
     Write-Host "Starting export: $repo"
     try {
         $context = Get-RepositoryContext -RepositoryPath $repo -RemoteName $settings.RemoteName
-        $result = Export-RepositoryState -Context $context -OutputRoot $settings.OutputRoot -IncludeUntracked:$settings.IncludeUntracked -IncludeIgnored:$settings.IncludeIgnored -IgnoredIncludePatterns $settings.IgnoredIncludePatterns -IsDryRun:$DryRun
+        $result = Export-RepositoryState -Context $context -ExportRoot $settings.ExportRoot -IncludeUntracked:$settings.IncludeUntracked -IncludeIgnored:$settings.IncludeIgnored -IgnoredIncludePatterns $settings.IgnoredIncludePatterns -ArchiveExisting:$settings.ArchiveExisting
         $reports += $result
         Write-Host "Export completed: $repo"
-        Write-Host "  Bundle: $($result.OutputFolder)"
+        Write-Host "  Bundle: $($result.ExportFolder)"
         Write-Host "  Log: $($result.LogPath)"
     }
     catch {
@@ -581,12 +684,12 @@ foreach ($repo in $settings.Repositories) {
             $failureLog = $existingLog
         }
         if (-not $failureLog) {
-            $failureLog = Write-FailureLog -OutputRoot $settings.OutputRoot -RepositoryPath $repo -ExistingLogPath $existingLog -ErrorMessage $_ -IsDryRun:$DryRun
+            $failureLog = Write-FailureLog -ExportRoot $settings.ExportRoot -RepositoryPath $repo -ExistingLogPath $existingLog -ErrorMessage $_
         }
         if ($failureLog) { Write-Host "  Failure log: $failureLog" }
         $reports += [pscustomobject]@{
             Repository   = $repo
-            OutputFolder = $null
+            ExportFolder = $null
             MetadataPath = $null
             LogPath      = $failureLog
             Stashes      = 0
@@ -615,5 +718,3 @@ foreach ($report in $reports) {
         Write-Host " - $($report.Repository): stashes=$($report.Stashes) diff=$($report.WorkingDiff) untracked=$($report.Untracked) ignored=$($report.Ignored)"
     }
 }
-
-if ($DryRun) { Write-Host 'Dry-run completed. No files were written.' }

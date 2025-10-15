@@ -13,17 +13,14 @@ Git Sync is a PowerShell 7+ toolkit for exporting and restoring the full working
 ## Backing Up Repositories
 
 ```powershell
-# Export a single repo to the default ./git-sync-exports folder
+# Export a single repo to the default ./output folder
 pwsh ./backup.ps1 -RepositoryPath 'D:\src\my-app'
 
 # Export multiple repos to a custom location and remote
 pwsh ./backup.ps1 `
 		-RepositoryPath 'D:\src\my-app','D:\src\infra-svc' `
-		-OutputRoot 'E:\GitSyncBackups' `
+		-ExportRoot 'E:\GitSyncBackups' `
 		-RemoteName 'origin'
-
-# Use a config file and override ignored file behavior
-pwsh ./backup.ps1 -ConfigPath .\backup.config.json -IgnoredIncludePattern 'publish/**'
 
 # Include multiple ignored folders (per repo or glob paths)
 pwsh ./backup.ps1 `
@@ -31,86 +28,53 @@ pwsh ./backup.ps1 `
 	-IgnoredIncludePattern \
 		'MX.Radon.Rest.Service.Core/bin/Debug/net8.0/publish/**', \
 		'PlatformDependencies/**'
+
+# Archive the previous export before writing a new bundle
+pwsh ./backup.ps1 `
+	-RepositoryPath 'D:\src\my-app' `
+	-ExportRoot 'E:\GitSyncBackups' `
+	-ArchiveExisting
 ```
 
-The backup script stores each run under `<OutputRoot>/<repo>/<timestamp>/` with:
-- `metadata.json` describing the repo and export details
+The backup script stores each run under `<ExportRoot>/<repo>/` with:
+- `metadata.json` describing the repo (remote URL, branch/commit, paths, status)
 - `patches/` containing stash patches and the working tree diff
 - `files/untracked` and `files/ignored` for copied content
 - `logs/export.log` summarizing the export
+
+When you pass `-ArchiveExisting` (or enable `archiveExisting` in configuration), the previous export folder is moved into `_archives/<repo>/<timestamp>` before the new bundle is written. The archive timestamp is taken from the prior bundle's `metadata.json` when available, otherwise the current time is used.
 
 ## Restoring Repositories
 
 ```powershell
 # Restore a single exported repository to D:\Worktree\my-app
 pwsh ./restore.ps1 `
-		-BundlePath 'E:\GitSyncBackups\my-app\20251013-153045' `
-		-TargetRoot 'D:\Worktree'
+	-ExportRoot 'E:\GitSyncBackups\my-app' `
+	-RepositoryRoot 'D:\Worktree'
 
 # Restore everything from a backup root, skipping file copy
-pwsh ./restore.ps1 -BundlePath 'E:\GitSyncBackups' -SkipFiles
+pwsh ./restore.ps1 -ExportRoot 'E:\GitSyncBackups' -SkipFiles
 
 # Restore using a local mirror to speed up cloning
 pwsh ./restore.ps1 `
-	-BundlePath 'E:\GitSyncBackups\my-app\20251013-153045' `
-	-TargetRoot 'D:\Worktree' `
-	-MirrorRoot 'D:\git-mirrors'
-
-# Use configuration plus flags for finer control
-pwsh ./restore.ps1 `
-		-BundlePath 'E:\GitSyncBackups' `
-		-ConfigPath .\restore.config.json `
-		-SkipStashes
+	-ExportRoot 'E:\GitSyncBackups\my-app' `
+	-RepositoryRoot 'D:\Worktree' `
+	-GitCacheRoot 'D:\git-cache'
 ```
 
 Restore will:
-- Clone the recorded remote into the requested target path (path must not already exist)
+- Clone the recorded remote into the requested repository path (path must not already exist)
 - Apply the working tree patch
 - Copy untracked/ignored files (unless skipped)
 - Recreate stashes in chronological order, preserving timestamps when available
 - Create a backup of the cloned repo under `<bundle>/backups/` unless `-SkipBackup` is specified
-
-## Configuration Files
-- JSON and `.psd1` files are supported for both scripts.
-- Example `backup.config.json`:
-
-```json
-{
-	"repositories": [
-		"D:\\src\\my-app",
-		"D:\\src\\infra-svc"
-	],
-	"outputRoot": "E:\\GitSyncBackups",
-	"remoteName": "origin",
-	"includeUntrackedFiles": true,
-	"includeIgnoredFiles": true,
-	"ignoredIncludePatterns": [
-		"publish/**",
-		"MX.Radon.Rest.Service.Core/bin/Debug/net8.0/publish/**",
-		"PlatformDependencies/**"
-	]
-}
-```
-
-Command-line parameters always override values in the config file.
-
-- Example `restore.config.json` (partial):
-
-```json
-{
-	"targetRoot": "D:\\Worktree",
-	"mirrorRoot": "D:\\git-mirrors",
-	"mirrors": {
-		"my-app": "D:\\git-mirrors\\my-app.git"
-	}
-}
-```
-
-When `mirrors` is provided, matching repository names use the explicit path; `mirrorRoot` serves as a default base (the script checks both `<name>.git` and `<name>` folders under the root).
+- Write a repository-side log at `<restored repo>/logs/git-sync/import.log` for quick inspection after import
+- Reset the freshly cloned repository to the recorded branch/commit before replaying working tree changes
 
 ## Additional Notes
 - `backup.ps1` defaults to remote name `origin` when not provided.
-- `backup.ps1` can narrow ignored content using `-IgnoredIncludePattern` (or the matching config entry) to copy only the ignored paths you specify.
-- `restore.ps1` can clone from a local bare mirror via `-MirrorRoot` or `mirrors` config entries; after cloning it repoints the remote to the original URL.
+- `backup.ps1` can narrow ignored content using `-IgnoredIncludePattern` to copy only the ignored paths you specify.
+- `restore.ps1` can seed clones from a local Git cache via `-GitCacheRoot` (defaults to `%TEMP%\git-sync-cache`); when a cache is missing it creates a bare mirror automatically, refreshes existing mirrors, and then repoints the restored remote to the original URL. Mirror locations embedded in `metadata.json` are also honored.
+- Both scripts rely entirely on bundle metadata and command-line parameters—there is no config file support.
 - Both scripts emit summary information to the console and detailed logs inside each bundle.
 - The PRD in `docs/product-requirements.md` tracks future enhancements and outstanding questions.

@@ -6,6 +6,7 @@ These notes describe how GitHub Copilot (and similar coding assistants) should i
 - Prefer concise, action-oriented responses.
 - Highlight assumptions or uncertainties explicitly.
 - Reference files with relative paths (e.g., `scripts/export.ps1`).
+- Always keep the readme.md, docs/product-requirements.md and docs/copilot-instructions.md files up to date during code generations.
 
 ## Coding Conventions
 - PowerShell scripts must target PowerShell 7+ exclusively.

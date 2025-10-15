@@ -2,36 +2,19 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [string]$BundlePath,
-    [string]$ConfigPath,
-    [string]$TargetRoot,
-    [string]$MirrorRoot,
+    [string]$ExportRoot,
+    [string]$RepositoryRoot,
+    [string]$GitCacheRoot,
     [switch]$SkipClone,
     [switch]$SkipCleanCheck,
     [switch]$SkipWorkingTree,
     [switch]$SkipStashes,
     [switch]$SkipFiles,
-    [switch]$DryRun,
-    [switch]$Force,
     [switch]$SkipBackup
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
-function Read-Config {
-    param([string]$Path)
-
-    if (-not $Path) { return @{} }
-    if (-not (Test-Path -LiteralPath $Path)) { throw "Configuration file not found at '$Path'." }
-
-    $raw = Get-Content -LiteralPath $Path -Raw
-    switch ([System.IO.Path]::GetExtension($Path).ToLowerInvariant()) {
-        '.json' { return $raw | ConvertFrom-Json -Depth 12 }
-        '.psd1' { return Invoke-Expression $raw }
-        default { throw "Unsupported configuration format '$Path'." }
-    }
-}
 
 function Resolve-BundleTargets {
     param([string]$Root)
@@ -59,41 +42,54 @@ function Resolve-TargetPath {
 
     if ($RootOverride) { return [System.IO.Path]::GetFullPath((Join-Path -Path $RootOverride -ChildPath $Bundle.Metadata.repositoryName)) }
     if ($Bundle.Metadata.repositoryPath) { return [System.IO.Path]::GetFullPath($Bundle.Metadata.repositoryPath) }
-    throw "Repository path is not defined in metadata and no target root override was provided."
+    throw "Repository path is not defined in metadata and no repository root override was provided."
 }
 
 function Resolve-MirrorPath {
     param(
         $Bundle,
-        [string]$CliMirrorRoot,
-        $Config
+        [string]$CliGitCacheRoot
     )
 
     $repoName = $Bundle.Metadata.repositoryName
     if (-not $repoName) { return $null }
 
     $candidates = [System.Collections.Generic.List[string]]::new()
+    $metadataProperties = $Bundle.Metadata.PSObject.Properties
+    $mirrorPathProperty = $metadataProperties.Match('mirrorPath') | Select-Object -First 1
 
-    if ($Config.mirrors) {
-        if ($Config.mirrors -is [System.Collections.IDictionary]) {
-            if ($Config.mirrors.Contains($repoName)) {
-                $candidates.Add($Config.mirrors[$repoName])
+    if ($mirrorPathProperty -and $mirrorPathProperty.Value) {
+        $candidates.Add([string]$mirrorPathProperty.Value)
+    }
+
+    $mirrorsProperty = $metadataProperties.Match('mirrors') | Select-Object -First 1
+    if ($mirrorsProperty -and $null -ne $mirrorsProperty.Value) {
+        $mirrors = $mirrorsProperty.Value
+        if ($mirrors -is [System.Collections.IDictionary]) {
+            if ($mirrors.Contains($repoName)) {
+                $value = $mirrors[$repoName]
+                if (-not [string]::IsNullOrWhiteSpace($value)) { $candidates.Add([string]$value) }
+            }
+            foreach ($value in $mirrors.Values) {
+                if (-not [string]::IsNullOrWhiteSpace($value)) { $candidates.Add([string]$value) }
             }
         }
-        else {
-            $property = $Config.mirrors.PSObject.Properties | Where-Object { $_.Name -eq $repoName }
-            if ($property) { $candidates.Add($property.Value) }
+        elseif ($mirrors -is [string]) {
+            if (-not [string]::IsNullOrWhiteSpace($mirrors)) { $candidates.Add([string]$mirrors) }
+        }
+        elseif ($mirrors -is [System.Collections.IEnumerable]) {
+            foreach ($entry in $mirrors) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$entry)) { $candidates.Add([string]$entry) }
+            }
+        }
+        elseif ($mirrors) {
+            $candidates.Add([string]$mirrors)
         }
     }
 
-    $roots = @()
-    if ($CliMirrorRoot) { $roots += $CliMirrorRoot }
-    if ($Config.mirrorRoot) { $roots += $Config.mirrorRoot }
-
-    foreach ($root in $roots) {
-        if (-not $root) { continue }
-        $candidates.Add((Join-Path -Path $root -ChildPath ("$repoName.git")))
-        $candidates.Add((Join-Path -Path $root -ChildPath $repoName))
+    if ($CliGitCacheRoot) {
+        $candidates.Add((Join-Path -Path $CliGitCacheRoot -ChildPath ("$repoName.git")))
+        $candidates.Add((Join-Path -Path $CliGitCacheRoot -ChildPath $repoName))
     }
 
     foreach ($candidate in $candidates) {
@@ -106,13 +102,131 @@ function Resolve-MirrorPath {
     return $null
 }
 
-function Initialize-Directory {
-    param([string]$Path, [switch]$IsDryRun)
+function New-GitCacheMirror {
+    param(
+        [string]$GitCacheRoot,
+        [string]$RepositoryName,
+        [string]$RemoteUrl
+    )
 
-    if ($IsDryRun) { return $Path }
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    if (-not $GitCacheRoot -or -not $RepositoryName -or -not $RemoteUrl) { return $null }
+
+    $mirrorFolder = Join-Path -Path $GitCacheRoot -ChildPath ("$RepositoryName.git")
+    if (Test-Path -LiteralPath $mirrorFolder) {
+        return (Resolve-Path -LiteralPath $mirrorFolder).Path
     }
+
+    Initialize-Directory -Path (Split-Path -Path $mirrorFolder -Parent) | Out-Null
+    Write-Host "Seeding Git cache mirror at $mirrorFolder"
+
+    git clone --mirror $RemoteUrl $mirrorFolder
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Failed to seed Git cache mirror for '$RepositoryName'."
+        Remove-Item -LiteralPath $mirrorFolder -Recurse -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+
+    return (Resolve-Path -LiteralPath $mirrorFolder).Path
+}
+
+function Update-GitCacheMirror {
+    param([string]$MirrorPath)
+
+    if (-not $MirrorPath -or -not (Test-Path -LiteralPath $MirrorPath)) { return $null }
+
+    Push-Location -LiteralPath $MirrorPath
+    try {
+        git remote update
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Failed to update Git cache mirror at '$MirrorPath'."
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    return (Resolve-Path -LiteralPath $MirrorPath).Path
+}
+
+function Get-BundleBranchName {
+    param($Bundle)
+
+    if (-not $Bundle -or -not $Bundle.Metadata) { return $null }
+
+    $properties = $Bundle.Metadata.PSObject.Properties
+    $branchProperty = $properties.Match('currentBranch') | Select-Object -First 1
+    if ($branchProperty -and -not [string]::IsNullOrWhiteSpace([string]$branchProperty.Value)) {
+        return [string]$branchProperty.Value
+    }
+
+    if ($Bundle.Metadata.defaultBranch) {
+        return [string]$Bundle.Metadata.defaultBranch
+    }
+
+    return $null
+}
+
+function Sync-RepositoryState {
+    param(
+        $Bundle,
+        [string]$RepositoryPath,
+        $Log
+    )
+
+    if (-not $RepositoryPath) { return }
+
+    $headCommit = $Bundle.Metadata.headCommit
+    $branchName = Get-BundleBranchName -Bundle $Bundle
+    $remoteName = if ($Bundle.Metadata.remoteName) { $Bundle.Metadata.remoteName } else { 'origin' }
+
+    Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('fetch', '--all', '--prune') | Out-Null
+    if ($Log) { $Log.Add('Fetched remote updates.') }
+
+    $checkoutPerformed = $false
+    if ($headCommit) {
+        Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $headCommit) | Out-Null
+        if ($Log) { $Log.Add("Checked out recorded commit $headCommit") }
+        $checkoutPerformed = $true
+
+        if ($branchName) {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('branch', '-f', $branchName, $headCommit) | Out-Null
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $branchName) | Out-Null
+            if ($Log) { $Log.Add("Checked out branch $branchName") }
+
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('branch', '--set-upstream-to', "$remoteName/$branchName", $branchName) | Out-Null
+            }
+            catch {
+                Write-Warning "Unable to set upstream for branch '$branchName': $($_.Exception.Message)"
+                if ($Log) { $Log.Add("Warning: upstream not set for $branchName") }
+            }
+        }
+    }
+    elseif ($branchName) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $branchName) | Out-Null
+            $checkoutPerformed = $true
+        }
+        catch {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '-b', $branchName, "$remoteName/$branchName") | Out-Null
+            $checkoutPerformed = $true
+        }
+
+        if ($Log) { $Log.Add("Checked out branch $branchName") }
+    }
+
+    if (-not $checkoutPerformed -and $Log) {
+        $Log.Add('Repository left on default clone branch.')
+    }
+}
+
+function Initialize-Directory {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        [System.IO.Directory]::CreateDirectory($Path) | Out-Null
+    }
+
     return (Resolve-Path -LiteralPath $Path).Path
 }
 
@@ -135,7 +249,6 @@ function Initialize-Repository {
         $Bundle,
         [string]$TargetPath,
         [switch]$SkipClone,
-        [switch]$IsDryRun,
         [string]$MirrorPath
     )
 
@@ -145,8 +258,7 @@ function Initialize-Repository {
     if ($SkipClone) { throw "Repository not found at '$TargetPath' and cloning is disabled." }
 
     $parent = Split-Path -Path $TargetPath -Parent
-    Initialize-Directory -Path $parent -IsDryRun:$IsDryRun | Out-Null
-    if ($IsDryRun) { return $TargetPath }
+    Initialize-Directory -Path $parent | Out-Null
 
     $remoteName = if ($Bundle.Metadata.remoteName) { $Bundle.Metadata.remoteName } else { 'origin' }
     $remoteUrl = $Bundle.Metadata.repositoryUrl
@@ -171,7 +283,7 @@ function Initialize-Repository {
         if ($LASTEXITCODE -ne 0) { throw "Git clone failed for '$remoteUrl'." }
     }
 
-    return (Resolve-Path -LiteralPath $TargetPath).Path
+    return [System.IO.Path]::GetFullPath($TargetPath)
 }
 
 function Test-CleanWorkingTree {
@@ -186,29 +298,103 @@ function Get-PatchPath {
     return Join-Path -Path $Bundle.BundlePath -ChildPath $RelativePath
 }
 
-function Invoke-WorkingPatchRestore {
-    param([string]$RepositoryPath, $Bundle, [switch]$IsDryRun)
+function Initialize-PatchDirectories {
+    param(
+        [string]$RepositoryPath,
+        [string]$PatchPath
+    )
 
-    $working = $Bundle.Metadata.workingTree
-    if (-not $working -or -not $working.patchPath) { return $false }
+    if (-not (Test-Path -LiteralPath $PatchPath)) { return }
 
-    $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $working.patchPath
-    if (-not (Test-Path -LiteralPath $absolute)) { throw "Working tree patch not found at '$absolute'." }
-    if ($IsDryRun) { return $true }
+    $lines = Get-Content -LiteralPath $PatchPath
+    foreach ($line in $lines) {
+        if ($line -like '+++ b/*') {
+            $relative = $line.Substring(6)
+            if ($relative -eq '/dev/null') { continue }
+            $normalized = $relative -replace '/', [System.IO.Path]::DirectorySeparatorChar
+            $parent = Split-Path -Path $normalized -Parent
+            if ([string]::IsNullOrWhiteSpace($parent)) { continue }
+            $fullPath = Join-Path -Path $RepositoryPath -ChildPath $parent
+            Initialize-Directory -Path $fullPath | Out-Null
+        }
+    }
+}
+
+function Invoke-GitPatch {
+    param(
+        [string]$RepositoryPath,
+        [string]$PatchPath,
+        [string]$Context
+    )
+
+    if (-not (Test-Path -LiteralPath $PatchPath)) {
+        throw "Patch not found at '$PatchPath' for $Context."
+    }
+
+    $result = [pscustomobject]@{
+        Applied        = $false
+        Strategy       = $null
+        AlreadyApplied = $false
+    }
+
+    Initialize-PatchDirectories -RepositoryPath $RepositoryPath -PatchPath $PatchPath
 
     Push-Location -LiteralPath $RepositoryPath
     try {
-        git apply --whitespace=nowarn $absolute
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to apply working tree patch.' }
+        git apply --whitespace=nowarn $PatchPath | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $result.Applied = $true
+            $result.Strategy = 'direct'
+            return $result
+        }
+
+        git apply --whitespace=nowarn --3way $PatchPath | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $result.Applied = $true
+            $result.Strategy = '3-way'
+            return $result
+        }
+
+        git apply --reverse --check $PatchPath | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $result.AlreadyApplied = $true
+            Write-Verbose "Patch already present for $Context; skipping."
+            return $result
+        }
+
+        throw "Failed to apply $Context from '$PatchPath'."
     }
     finally {
         Pop-Location
     }
-    return $true
+}
+
+function Invoke-WorkingPatchRestore {
+    param([string]$RepositoryPath, $Bundle)
+
+    $working = $Bundle.Metadata.workingTree
+    if (-not $working -or -not $working.patchPath) {
+        return [pscustomobject]@{ Applied = $false; Strategy = $null; AlreadyPresent = $false }
+    }
+
+    $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $working.patchPath
+    $patchResult = Invoke-GitPatch -RepositoryPath $RepositoryPath -PatchPath $absolute -Context 'working tree patch'
+
+    return [pscustomobject]@{
+        Applied        = $patchResult.Applied
+        Strategy       = if ($patchResult.AlreadyApplied) { 'existing' } else { $patchResult.Strategy }
+        AlreadyPresent = $patchResult.AlreadyApplied
+    }
 }
 
 function Restore-FileCategory {
-    param([string]$RepositoryPath, [string]$BundlePath, [string]$Category, [switch]$IsDryRun)
+    param(
+        [string]$RepositoryPath,
+        [string]$BundlePath,
+        [string]$Category,
+        $LogEntries,
+        $RollingLog
+    )
 
     $sourceRoot = Join-Path -Path $BundlePath -ChildPath "files/$Category"
     if (-not (Test-Path -LiteralPath $sourceRoot)) { return 0 }
@@ -219,12 +405,172 @@ function Restore-FileCategory {
     foreach ($item in $items) {
         $relative = $item.FullName.Substring($sourceRoot.Length).TrimStart([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
         $destination = Join-Path -Path $RepositoryPath -ChildPath $relative
-        Initialize-Directory -Path (Split-Path -Path $destination -Parent) -IsDryRun:$IsDryRun | Out-Null
-        if (-not $IsDryRun) {
-            Copy-Item -LiteralPath $item.FullName -Destination $destination -Force
+        Initialize-Directory -Path (Split-Path -Path $destination -Parent) | Out-Null
+        Copy-Item -LiteralPath $item.FullName -Destination $destination -Force
+
+        if ($LogEntries -and $LogEntries.PSObject.Methods.Match('Add').Count -gt 0) {
+            $LogEntries.Add("COPY[$Category]: $relative -> $destination")
+        }
+
+        if ($RollingLog -and $RollingLog.PSObject.Properties.Match('Queue').Count -gt 0) {
+            $RollingLog.Queue.Enqueue("${Category}: $relative")
+            $maxEntries = if ($RollingLog.PSObject.Properties.Match('MaxEntries').Count -gt 0 -and $RollingLog.MaxEntries) {
+                [int]$RollingLog.MaxEntries
+            }
+            else { 5 }
+            while ($RollingLog.Queue.Count -gt $maxEntries) {
+                $null = $RollingLog.Queue.Dequeue()
+            }
+            Show-RollingLog -RollingLog $RollingLog
         }
     }
+
+    if ($LogEntries -and $LogEntries.PSObject.Methods.Match('Add').Count -gt 0) {
+        $LogEntries.Add("CATEGORY[$Category]: restored $($items.Count) files")
+    }
+
     return $items.Count
+}
+
+function New-RollingLogDisplay {
+    param(
+        [string]$Label,
+        [int]$MaxEntries = 5
+    )
+
+    return [pscustomobject]@{
+        Label          = $Label
+        Queue          = [System.Collections.Generic.Queue[string]]::new()
+        MaxEntries     = $MaxEntries
+        LinesRendered  = 0
+    }
+}
+
+function Show-RollingLog {
+    param($RollingLog)
+
+    if (-not $RollingLog) { return }
+
+    $queue = $RollingLog.Queue
+    $lines = @("  $($RollingLog.Label) (last $($queue.Count)):")
+    $lines += $queue.ToArray() | ForEach-Object { "    $_" }
+
+    if ([System.Console]::IsOutputRedirected) {
+        foreach ($line in $lines) { Write-Host $line }
+        $RollingLog.LinesRendered = $lines.Count
+        return
+    }
+
+    $esc = [char]27
+    $rendered = [int]$RollingLog.LinesRendered
+    if ($rendered -gt 0) {
+        $builder = [System.Text.StringBuilder]::new()
+        $null = $builder.AppendFormat("{0}[{1}A", $esc, $rendered)
+        for ($i = 0; $i -lt $rendered; $i++) {
+            $null = $builder.AppendFormat("{0}[2K", $esc)
+            if ($i -lt ($rendered - 1)) {
+                $null = $builder.AppendFormat("{0}[1B", $esc)
+            }
+        }
+        if ($rendered -gt 1) {
+            $null = $builder.AppendFormat("{0}[{1}A", $esc, $rendered - 1)
+        }
+        $null = $builder.AppendFormat("{0}[1G", $esc)
+        Write-Host -NoNewline $builder.ToString()
+    }
+
+    foreach ($line in $lines) {
+        Write-Host $line
+    }
+
+    $RollingLog.LinesRendered = $lines.Count
+}
+
+function Start-ImportLog {
+    param(
+        [string]$Path,
+        [string]$Heading
+    )
+
+    if (-not $Path) { return $null }
+
+    $parent = Split-Path -Path $Path -Parent
+    Initialize-Directory -Path $parent | Out-Null
+
+    $writer = [System.IO.StreamWriter]::new($Path, $false, [System.Text.Encoding]::ASCII)
+    $writer.AutoFlush = $true
+
+    $log = [pscustomobject]@{
+        Path   = $Path
+        Writer = $writer
+    }
+
+    $log | Add-Member -MemberType ScriptMethod -Name Add -Value {
+        param([string]$Message)
+        if ([string]::IsNullOrWhiteSpace($Message)) {
+            $this.Writer.WriteLine()
+        }
+        else {
+            $this.Writer.WriteLine($Message)
+        }
+    }
+
+    $log | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        if ($this.Writer) {
+            $this.Writer.Flush()
+            $this.Writer.Dispose()
+        }
+    }
+
+    if ($Heading) {
+        $log.Add($Heading)
+    }
+
+    return $log
+}
+
+function New-ImportLogFanout {
+    $fanout = [pscustomobject]@{
+        Targets = [System.Collections.Generic.List[object]]::new()
+        History = [System.Collections.Generic.List[string]]::new()
+    }
+
+    $fanout | Add-Member -MemberType ScriptMethod -Name AddTarget -Value {
+        param($Target)
+        if ($null -ne $Target) {
+            $this.Targets.Add($Target)
+            foreach ($entry in $this.History) {
+                if ($Target.PSObject.Methods.Match('Add').Count -gt 0) {
+                    $Target.Add($entry)
+                }
+            }
+        }
+        return $this
+    }
+
+    $fanout | Add-Member -MemberType ScriptMethod -Name Add -Value {
+        param([string]$Message)
+        if ($null -ne $Message) {
+            $this.History.Add($Message)
+        }
+        foreach ($target in $this.Targets) {
+            if ($target -and $target.PSObject.Methods.Match('Add').Count -gt 0) {
+                $target.Add($Message)
+            }
+        }
+    }
+
+    $fanout | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+        foreach ($target in $this.Targets) {
+            if ($target -and $target.PSObject.Methods.Match('Dispose').Count -gt 0) {
+                $target.Dispose()
+            }
+        }
+        $this.Targets.Clear()
+        $this.History.Clear()
+    }
+
+    return $fanout
 }
 
 function Set-GitTimestampEnvironment {
@@ -247,31 +593,40 @@ function Restore-GitTimestampEnvironment {
 }
 
 function Invoke-StashRestore {
-    param([string]$RepositoryPath, $Bundle, [switch]$IsDryRun)
+    param([string]$RepositoryPath, $Bundle)
 
     $stashes = @($Bundle.Metadata.stashes)
-    if (-not $stashes -or $stashes.Count -eq 0) { return 0 }
+    if (-not $stashes -or $stashes.Count -eq 0) { return [pscustomobject]@{ Restored = 0; Failures = @() } }
 
     $ordered = $stashes | Sort-Object {
         try { [datetime]$_.createdOn }
         catch { [datetime]::MinValue }
     }
 
+    $restored = 0
+    $failures = [System.Collections.Generic.List[string]]::new()
+
     Push-Location -LiteralPath $RepositoryPath
     try {
         foreach ($stash in $ordered) {
             $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $stash.patchPath
-            if (-not (Test-Path -LiteralPath $absolute)) { throw "Stash patch missing at '$absolute'." }
-            if ($IsDryRun) { continue }
-
-            git apply --whitespace=nowarn $absolute
-            if ($LASTEXITCODE -ne 0) { throw "Failed to apply stash patch '$($stash.patchPath)'." }
-
             $snapshot = $null
-            if ($stash.createdOn) { $snapshot = Set-GitTimestampEnvironment -Timestamp $stash.createdOn }
+
             try {
-                git stash push --include-untracked -m ($stash.message ?? 'Restored stash')
-                if ($LASTEXITCODE -ne 0) { throw "Failed to recreate stash for '$($stash.patchPath)'." }
+                $patchResult = Invoke-GitPatch -RepositoryPath $RepositoryPath -PatchPath $absolute -Context "stash patch '$($stash.patchPath)'"
+                if ($patchResult.AlreadyApplied) {
+                    Write-Verbose "Stash patch '$($stash.patchPath)' already present; continuing."
+                }
+
+                if ($stash.createdOn) { $snapshot = Set-GitTimestampEnvironment -Timestamp $stash.createdOn }
+                git stash push --include-untracked -m ($stash.message ?? 'Restored stash') | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "Failed to recreate stash for '$($stash.patchPath)' (exit code $LASTEXITCODE)." }
+                $restored++
+            }
+            catch {
+                $failureMessage = "Failed to restore stash '$($stash.patchPath)' from '$absolute': $($_.Exception.Message)"
+                Write-Warning $failureMessage
+                $failures.Add($failureMessage)
             }
             finally {
                 if ($snapshot) { Restore-GitTimestampEnvironment -Snapshot $snapshot }
@@ -282,21 +637,22 @@ function Invoke-StashRestore {
         Pop-Location
     }
 
-    return $stashes.Count
+    return [pscustomobject]@{
+        Restored = $restored
+        Failures = $failures
+    }
 }
 
 function New-RepositoryBackup {
-    param([string]$RepositoryPath, [string]$BundleRoot, [switch]$IsDryRun)
+    param([string]$RepositoryPath, [string]$BundleRoot)
 
     if (-not (Test-Path -LiteralPath $RepositoryPath)) { return $null }
 
     $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $backupRoot = Join-Path -Path $BundleRoot -ChildPath 'backups'
-    Initialize-Directory -Path $backupRoot -IsDryRun:$IsDryRun | Out-Null
+    Initialize-Directory -Path $backupRoot | Out-Null
     $repoName = Split-Path -Path $RepositoryPath -Leaf
     $backupPath = Join-Path -Path $backupRoot -ChildPath "$repoName-$timestamp"
-
-    if ($IsDryRun) { return $backupPath }
 
     Copy-Item -LiteralPath $RepositoryPath -Destination $backupPath -Recurse -Force
     return $backupPath
@@ -312,91 +668,167 @@ function Invoke-BundleImport {
         [switch]$SkipWorkingTree,
         [switch]$SkipStashes,
         [switch]$SkipFiles,
-        [switch]$IsDryRun,
-        [switch]$Force,
         [switch]$SkipBackup
     )
 
-    $log = [System.Collections.Generic.List[string]]::new()
-    $log.Add("Import started at $(Get-Date -Format o)")
-    $log.Add("Bundle: $($Bundle.BundlePath)")
-
-    $repoPath = Initialize-Repository -Bundle $Bundle -TargetPath $TargetPath -SkipClone:$SkipClone -IsDryRun:$IsDryRun -MirrorPath $MirrorPath
-    if ($MirrorPath) { $log.Add("Mirror used: $MirrorPath") }
-
-    if (-not $SkipCleanCheck) {
-        try {
-            Test-CleanWorkingTree -RepositoryPath $repoPath
-        }
-        catch {
-            if (-not $Force) { throw }
-            $log.Add('Working tree not clean; proceeding due to Force flag.')
-        }
-    }
-
+    $bundleLogFolder = Join-Path -Path $Bundle.BundlePath -ChildPath 'logs'
+    $bundleLogPath = Join-Path -Path $bundleLogFolder -ChildPath 'import.log'
+    $repoLogFolder = $null
+    $repoLogPath = $null
+    $repoPath = $null
+    $repoLogWriter = $null
+    $bundleLogWriter = $null
+    $logFanout = New-ImportLogFanout
+    $result = $null
     $backupPath = $null
-    if (-not $SkipBackup) {
-        $backupPath = New-RepositoryBackup -RepositoryPath $repoPath -BundleRoot $Bundle.BundlePath -IsDryRun:$IsDryRun
-        if ($backupPath) { $log.Add("Backup created at $backupPath") }
-    }
-
     $patchApplied = $false
-    if (-not $SkipWorkingTree) {
-        $patchApplied = Invoke-WorkingPatchRestore -RepositoryPath $repoPath -Bundle $Bundle -IsDryRun:$IsDryRun
-        if ($patchApplied) { $log.Add('Working tree patch applied.') }
-    }
-
     $filesRestored = 0
-    if (-not $SkipFiles) {
-        $filesRestored += Restore-FileCategory -RepositoryPath $repoPath -BundlePath $Bundle.BundlePath -Category 'untracked' -IsDryRun:$IsDryRun
-        $filesRestored += Restore-FileCategory -RepositoryPath $repoPath -BundlePath $Bundle.BundlePath -Category 'ignored' -IsDryRun:$IsDryRun
-        if ($filesRestored -gt 0) { $log.Add("Files restored: $filesRestored") }
-    }
-
     $stashesRestored = 0
-    if (-not $SkipStashes) {
-        $stashesRestored = Invoke-StashRestore -RepositoryPath $repoPath -Bundle $Bundle -IsDryRun:$IsDryRun
-        if ($stashesRestored -gt 0) { $log.Add("Stashes recreated: $stashesRestored") }
+    $stashResult = $null
+
+    try {
+        $bundleHeading = "Import started at $(Get-Date -Format o)"
+        $bundleLogWriter = Start-ImportLog -Path $bundleLogPath -Heading $bundleHeading
+        if ($bundleLogWriter) { $logFanout.AddTarget($bundleLogWriter) }
+
+        $logFanout.Add("Bundle: $($Bundle.BundlePath)")
+
+        $repoPath = Initialize-Repository -Bundle $Bundle -TargetPath $TargetPath -SkipClone:$SkipClone -MirrorPath $MirrorPath
+
+        if ($MirrorPath) {
+            $logFanout.Add("Mirror used: $MirrorPath")
+        }
+
+        if ($repoPath) {
+            $repoLogFolder = Join-Path -Path $repoPath -ChildPath 'logs/git-sync'
+            $repoLogPath = Join-Path -Path $repoLogFolder -ChildPath 'import.log'
+            $repoHeading = "Import started at $(Get-Date -Format o)"
+            $repoLogWriter = Start-ImportLog -Path $repoLogPath -Heading $repoHeading
+            if ($repoLogWriter) {
+                $logFanout.AddTarget($repoLogWriter)
+            }
+        }
+
+        Sync-RepositoryState -Bundle $Bundle -RepositoryPath $repoPath -Log $logFanout
+
+        if (-not $SkipCleanCheck) {
+            Test-CleanWorkingTree -RepositoryPath $repoPath
+            $logFanout.Add('Working tree verified clean.')
+        }
+
+        if (-not $SkipBackup) {
+            $backupPath = New-RepositoryBackup -RepositoryPath $repoPath -BundleRoot $Bundle.BundlePath
+            if ($backupPath) { $logFanout.Add("Backup created at $backupPath") }
+        }
+
+        if (-not $SkipWorkingTree) {
+            $patchResult = Invoke-WorkingPatchRestore -RepositoryPath $repoPath -Bundle $Bundle
+            if ($patchResult.Applied) {
+                $patchApplied = $true
+                $strategyNote = if ($patchResult.Strategy -eq '3-way') { ' (3-way merge)' } else { '' }
+                $logFanout.Add("Working tree patch applied$strategyNote")
+            }
+            elseif ($patchResult.AlreadyPresent) {
+                $logFanout.Add('Working tree changes already present; patch skipped.')
+            }
+        }
+
+        if (-not $SkipFiles) {
+            $fileRollingLog = New-RollingLogDisplay -Label 'Restored files' -MaxEntries 5
+            $filesRestored += Restore-FileCategory -RepositoryPath $repoPath -BundlePath $Bundle.BundlePath -Category 'untracked' -LogEntries $logFanout -RollingLog $fileRollingLog
+            $filesRestored += Restore-FileCategory -RepositoryPath $repoPath -BundlePath $Bundle.BundlePath -Category 'ignored' -LogEntries $logFanout -RollingLog $fileRollingLog
+            if ($filesRestored -gt 0) { $logFanout.Add("Files restored: $filesRestored") }
+        }
+
+        if (-not $SkipStashes) {
+            $stashResult = Invoke-StashRestore -RepositoryPath $repoPath -Bundle $Bundle
+            if ($stashResult -is [System.Array]) {
+                $stashResult = $stashResult | Select-Object -Last 1
+            }
+            $stashesRestored = $stashResult.Restored
+            if ($stashesRestored -gt 0) { $logFanout.Add("Stashes recreated: $stashesRestored") }
+            foreach ($failure in $stashResult.Failures) {
+                $logFanout.Add("Warning: $failure")
+            }
+        }
+
+        $logFanout.Add("Import finished at $(Get-Date -Format o)")
+
+        $result = [pscustomobject]@{
+            Repository      = $Bundle.Metadata.repositoryName
+            TargetPath      = $repoPath
+            BackupPath      = $backupPath
+            PatchApplied    = $patchApplied
+            FilesRestored   = $filesRestored
+            StashesRestored = $stashesRestored
+            StashFailures   = if ($null -ne $stashResult) { @($stashResult.Failures) } else { @() }
+            LogPath         = $bundleLogPath
+            RepositoryLog   = $repoLogPath
+            Error           = $null
+        }
+    }
+    catch {
+        $errorMessage = "ERROR: $($_.Exception.Message)"
+        $logFanout.Add($errorMessage)
+        $_.Exception.Data['GitSyncImportLogPath'] = $bundleLogPath
+        if ($repoLogPath) { $_.Exception.Data['GitSyncRepoImportLogPath'] = $repoLogPath }
+        throw
+    }
+    finally {
+        $logFanout.Dispose()
     }
 
-    $log.Add("Import finished at $(Get-Date -Format o)")
-
-    $logFolder = Join-Path -Path $Bundle.BundlePath -ChildPath 'logs'
-    Initialize-Directory -Path $logFolder -IsDryRun:$IsDryRun | Out-Null
-    $logPath = Join-Path -Path $logFolder -ChildPath 'import.log'
-    if (-not $IsDryRun) { $log | Out-File -Encoding ascii -FilePath $logPath }
-
-    return [pscustomobject]@{
-        Repository      = $Bundle.Metadata.repositoryName
-        TargetPath      = $repoPath
-        BackupPath      = $backupPath
-        PatchApplied    = $patchApplied
-        FilesRestored   = $filesRestored
-        StashesRestored = $stashesRestored
-        LogPath         = $logPath
-    }
+    return $result
 }
 
-$config = Read-Config -Path $ConfigPath
-$bundleFolders = Resolve-BundleTargets -Root $BundlePath
+$bundleFolders = Resolve-BundleTargets -Root $ExportRoot
+
+if (-not $GitCacheRoot) {
+    $GitCacheRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'git-sync-cache'
+}
+
+$GitCacheRoot = Initialize-Directory -Path $GitCacheRoot
 
 $summary = @()
 foreach ($folder in $bundleFolders) {
     try {
         $bundle = Read-BundleMetadata -BundleFolder $folder
-        $effectiveRoot = if ($TargetRoot) { $TargetRoot }
-            elseif ($config.targetRoot) { $config.targetRoot }
-            else { $null }
+        $effectiveRoot = if ($RepositoryRoot) { $RepositoryRoot } else { $null }
         $targetPath = Resolve-TargetPath -Bundle $bundle -RootOverride $effectiveRoot
 
-        $mirrorPath = Resolve-MirrorPath -Bundle $bundle -CliMirrorRoot $MirrorRoot -Config $config
+        $mirrorPath = Resolve-MirrorPath -Bundle $bundle -CliGitCacheRoot $GitCacheRoot
 
-        $result = Invoke-BundleImport -Bundle $bundle -TargetPath $targetPath -MirrorPath $mirrorPath -SkipClone:($SkipClone -or $config.skipClone) -SkipCleanCheck:($SkipCleanCheck -or $config.skipCleanCheck) -SkipWorkingTree:($SkipWorkingTree -or $config.skipWorkingTree) -SkipStashes:($SkipStashes -or $config.skipStashes) -SkipFiles:($SkipFiles -or $config.skipFiles) -IsDryRun:$DryRun -Force:($Force -or $config.force) -SkipBackup:($SkipBackup -or $config.skipBackup)
+    if (-not $mirrorPath -and -not $SkipClone -and $bundle.Metadata.repositoryUrl) {
+            $mirrorPath = New-GitCacheMirror -GitCacheRoot $GitCacheRoot -RepositoryName $bundle.Metadata.repositoryName -RemoteUrl $bundle.Metadata.repositoryUrl
+        }
+        elseif ($mirrorPath -and $mirrorPath.StartsWith($GitCacheRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $updatedPath = Update-GitCacheMirror -MirrorPath $mirrorPath
+            if ($updatedPath) { $mirrorPath = $updatedPath }
+        }
+
+        $result = Invoke-BundleImport -Bundle $bundle -TargetPath $targetPath -MirrorPath $mirrorPath -SkipClone:$SkipClone -SkipCleanCheck:$SkipCleanCheck -SkipWorkingTree:$SkipWorkingTree -SkipStashes:$SkipStashes -SkipFiles:$SkipFiles -SkipBackup:$SkipBackup
+        if ($result -is [System.Array]) {
+            $result = $result | Select-Object -Last 1
+        }
         $summary += $result
-        Write-Host "Import completed: $($result.Repository)"
+        if ($result -and $result.PSObject.Properties.Match('Repository').Count -gt 0) {
+            Write-Host "Import completed: $($result.Repository)"
+        }
+        else {
+            $resultType = if ($result) { $result.GetType().FullName } else { 'null' }
+            Write-Warning "Import completed with unexpected result type '$resultType'."
+        }
     }
     catch {
         Write-Error "Import failed for bundle '$folder': $_"
+        $bundleLogPath = $null
+        $repoLogPath = $null
+        if ($_.Exception.Data.Contains('GitSyncImportLogPath')) {
+            $bundleLogPath = $_.Exception.Data['GitSyncImportLogPath']
+        }
+        if ($_.Exception.Data.Contains('GitSyncRepoImportLogPath')) {
+            $repoLogPath = $_.Exception.Data['GitSyncRepoImportLogPath']
+        }
         $summary += [pscustomobject]@{
             Repository      = Split-Path -Path $folder -Leaf
             TargetPath      = $null
@@ -404,7 +836,9 @@ foreach ($folder in $bundleFolders) {
             PatchApplied    = $false
             FilesRestored   = 0
             StashesRestored = 0
-            LogPath         = $null
+            StashFailures   = @()
+            LogPath         = $bundleLogPath
+            RepositoryLog   = $repoLogPath
             Error           = $_.Exception.Message
         }
     }
@@ -413,12 +847,24 @@ foreach ($folder in $bundleFolders) {
 Write-Host ''
 Write-Host 'Import summary:'
 foreach ($item in $summary) {
+    if (-not $item -or $item.PSObject.Properties.Match('Error').Count -eq 0) {
+        Write-Warning 'Summary entry missing expected metadata.'
+        continue
+    }
+
     if ($item.Error) {
         Write-Host " - $($item.Repository): FAILED - $($item.Error)"
     }
     else {
         Write-Host " - $($item.Repository): stashes=$($item.StashesRestored) files=$($item.FilesRestored) patch=$($item.PatchApplied)"
+        if ($item.RepositoryLog) {
+            Write-Host "   Log: $($item.RepositoryLog)"
+        }
+        if ($item.StashFailures -and $item.StashFailures.Count -gt 0) {
+            foreach ($warning in $item.StashFailures) {
+                Write-Host "   Warning: $warning"
+            }
+        }
     }
 }
 
-if ($DryRun) { Write-Host 'Dry-run completed. No changes were applied.' }
