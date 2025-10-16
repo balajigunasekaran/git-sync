@@ -213,14 +213,25 @@ function Export-WorkingTreePatch {
         [string]$CommitId
     )
 
-    $diff = Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('diff', '--binary', 'HEAD')
-    if (-not $diff) { return $null }
-
     $relativePath = 'patches/working-tree.patch'
     $absolutePath = Join-Path -Path $PatchRoot -ChildPath $relativePath
     Initialize-Directory -Path (Split-Path -Path $absolutePath -Parent) | Out-Null
 
-    $diff | Out-File -Encoding ascii -FilePath $absolutePath
+    if (Test-Path -LiteralPath $absolutePath) {
+        Remove-Item -LiteralPath $absolutePath -Force
+    }
+
+    Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('diff', '--binary', 'HEAD', '--output', $absolutePath) | Out-Null
+
+    if (-not (Test-Path -LiteralPath $absolutePath)) {
+        return $null
+    }
+
+    $fileInfo = Get-Item -LiteralPath $absolutePath
+    if ($fileInfo.Length -eq 0) {
+        Remove-Item -LiteralPath $absolutePath -Force
+        return $null
+    }
 
     return [pscustomobject]@{
         patchPath  = $relativePath
