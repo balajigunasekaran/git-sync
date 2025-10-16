@@ -39,22 +39,28 @@ Developers need an automated way to export these states and rehydrate them on a 
 2. **State Capture (Export)**
    - Persist repo metadata: `origin` URL (configurable remote), default branch, current branch, HEAD commit hash, local path.
    - Export stash list as patch files (include untracked data).
-   - Export current working tree diff as patch.
+   - Export current working tree diff as patch, recording the branch and commit context used when generating the diff.
    - Copy untracked and ignored files into archive preserving relative paths.
    - Allow configurable export root; default to current directory.
+   - Support a root-directory scan mode that discovers immediate child folders containing Git repositories.
    - Timestamped backups for re-runs to avoid data loss.
 
 3. **State Restore (Import)**
    - Read exported metadata to determine clone path and remote.
    - Clone repository if destination absent; optionally skip if present.
    - Ensure clean working tree before applying migrations (configurable override).
+   - Before patching, checkout the recorded branch/commit context captured during export so diffs and stashes apply cleanly.
    - Apply working tree patch.
    - Restore untracked / ignored files (respect existing files with prompts or backups).
-   - Re-create stashes in chronological order with original messages and timestamps when available.
+   - Re-create stashes in chronological order with original messages, timestamps, and base commits when available.
+   - Persist per-bundle restore status (success/failure metadata plus log references) for use in subsequent runs.
 
 4. **Multi-Repository Support**
    - Batch operations over a list of repositories.
    - Produce summary report per repo indicating success/fail for each step.
+   - Support resumable restores: skip bundles that already completed successfully by default, with an opt-out flag to re-run everything.
+   - Automatically remove partially restored directories from prior failed attempts before retrying.
+   - Offer an optional policy (e.g., `-WhenExists`) to remove existing repository folders—even after successful runs—before restoring.
 
 6. **Safety & Logging**
    - Detailed logs (console + optional file) capturing Git output and decisions.

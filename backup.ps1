@@ -3,6 +3,8 @@
 param(
     [Parameter(ValueFromPipeline = $true, ValueFromPipelineByPropertyName = $true)]
     [string[]]$RepositoryPath,
+    [Parameter(ValueFromPipelineByPropertyName = $true)]
+    [string[]]$RepositoryRoot,
     [string]$ExportRoot,
     [string]$RemoteName,
     [switch]$ExcludeUntracked,
@@ -17,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 function Resolve-Settings {
     param(
         [string[]]$CliRepositories,
+        [string[]]$CliRepositoryRoots,
         [string]$CliExportRoot,
         [string]$CliRemoteName,
         [switch]$CliExcludeUntracked,
@@ -27,7 +30,24 @@ function Resolve-Settings {
 
     $repositories = @()
     if ($CliRepositories) { $repositories += $CliRepositories }
-    if (-not $repositories) { throw 'At least one repository path must be provided.' }
+
+    if ($CliRepositoryRoots) {
+        foreach ($root in $CliRepositoryRoots) {
+            $resolvedRoot = (Resolve-Path -LiteralPath $root -ErrorAction Stop).Path
+            $children = Get-ChildItem -LiteralPath $resolvedRoot -Directory -ErrorAction Stop
+            foreach ($child in $children) {
+                $gitFolder = Join-Path -Path $child.FullName -ChildPath '.git'
+                if (Test-Path -LiteralPath $gitFolder) {
+                    $repositories += $child.FullName
+                }
+            }
+        }
+    }
+
+    $repositories = @($repositories | Select-Object -Unique)
+    if (-not $repositories -or $repositories.Count -eq 0) { throw 'No repositories found. Provide -RepositoryPath or specify a root whose immediate child folders contain Git repositories.' }
+
+    $repositories = $repositories | ForEach-Object { (Resolve-Path -LiteralPath $_ -ErrorAction Stop).Path }
 
     $exportRoot = if ($CliExportRoot) { $CliExportRoot }
     else { Join-Path -Path (Get-Location).Path -ChildPath 'output' }
@@ -45,7 +65,7 @@ function Resolve-Settings {
     $archiveExisting = $CliArchiveExisting.IsPresent
 
     return [pscustomobject]@{
-        Repositories            = $repositories
+    Repositories            = $repositories
         ExportRoot              = [System.IO.Path]::GetFullPath($exportRoot)
         RemoteName              = $remoteName
         IncludeUntracked        = $includeUntracked
@@ -683,7 +703,7 @@ function Export-RepositoryState {
     }
 }
 
-$settings = Resolve-Settings -CliRepositories $RepositoryPath -CliExportRoot $ExportRoot -CliRemoteName $RemoteName -CliExcludeUntracked:$ExcludeUntracked -CliExcludeIgnored:$ExcludeIgnored -CliIgnoredIncludePattern $IgnoredIncludePattern -CliArchiveExisting:$ArchiveExisting
+$settings = Resolve-Settings -CliRepositories $RepositoryPath -CliRepositoryRoots $RepositoryRoot -CliExportRoot $ExportRoot -CliRemoteName $RemoteName -CliExcludeUntracked:$ExcludeUntracked -CliExcludeIgnored:$ExcludeIgnored -CliIgnoredIncludePattern $IgnoredIncludePattern -CliArchiveExisting:$ArchiveExisting
 
 Initialize-Directory -Path $settings.ExportRoot | Out-Null
 

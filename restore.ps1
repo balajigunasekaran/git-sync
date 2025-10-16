@@ -10,7 +10,10 @@ param(
     [switch]$SkipWorkingTree,
     [switch]$SkipStashes,
     [switch]$SkipFiles,
-    [switch]$SkipBackup
+    [switch]$SkipBackup,
+    [bool]$Resume = $true,
+    [ValidateSet('Skip', 'Replace')]
+    [string]$WhenExists = 'Skip'
 )
 
 Set-StrictMode -Version Latest
@@ -35,6 +38,51 @@ function Read-BundleMetadata {
     $metadataPath = Join-Path -Path $BundleFolder -ChildPath 'metadata.json'
     $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json -Depth 12
     return [pscustomobject]@{ BundlePath = $BundleFolder; Metadata = $metadata }
+}
+
+function Get-BundleStatusPath {
+    param([string]$BundlePath)
+
+    return Join-Path -Path $BundlePath -ChildPath 'logs/import-status.json'
+}
+
+function Read-BundleStatus {
+    param($Bundle)
+
+    $path = Get-BundleStatusPath -BundlePath $Bundle.BundlePath
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+
+    try {
+        return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -Depth 6
+    }
+    catch {
+        Write-Warning "Unable to parse bundle status at '$path': $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Write-BundleStatus {
+    param(
+        $Bundle,
+        [string]$Status,
+        [string]$TargetPath,
+        [string]$Message,
+        [string]$LogPath
+    )
+
+    $logsFolder = Join-Path -Path $Bundle.BundlePath -ChildPath 'logs'
+    Initialize-Directory -Path $logsFolder | Out-Null
+
+    $payload = [pscustomobject]@{
+        status       = $Status
+        targetPath   = $TargetPath
+        message      = $Message
+        logPath      = $LogPath
+        updatedOnUtc = (Get-Date).ToUniversalTime().ToString('o')
+    }
+
+    $statusPath = Get-BundleStatusPath -BundlePath $Bundle.BundlePath
+    $payload | ConvertTo-Json -Depth 6 | Out-File -Encoding ascii -FilePath $statusPath
 }
 
 function Resolve-TargetPath {
@@ -529,6 +577,25 @@ function Restore-FileCategory {
     return $items.Count
 }
 
+function Test-SupportsVirtualTerminal {
+    try {
+        if ([System.Console]::IsOutputRedirected) { return $false }
+    }
+    catch {
+        return $false
+    }
+
+    try {
+        $rendering = $PSStyle.OutputRendering
+        if ($rendering -eq 'PlainText') { return $false }
+    }
+    catch {
+        return $false
+    }
+
+    return $true
+}
+
 function New-RollingLogDisplay {
     param(
         [string]$Label,
@@ -540,6 +607,7 @@ function New-RollingLogDisplay {
         Queue          = [System.Collections.Generic.Queue[string]]::new()
         MaxEntries     = $MaxEntries
         LinesRendered  = 0
+        SupportsDynamic = (Test-SupportsVirtualTerminal)
     }
 }
 
@@ -547,6 +615,14 @@ function Show-RollingLog {
     param($RollingLog)
 
     if (-not $RollingLog) { return }
+
+    if (-not $RollingLog.SupportsDynamic) {
+        if ($RollingLog.Queue.Count -gt 0) {
+            $latest = $RollingLog.Queue.ToArray()[-1]
+            Write-Host "  $($RollingLog.Label): $latest"
+        }
+        return
+    }
 
     $queue = $RollingLog.Queue
     $lines = @("  $($RollingLog.Label) (last $($queue.Count)):")
@@ -800,7 +876,8 @@ function Invoke-BundleImport {
         }
 
         if ($repoPath) {
-            $repoLogFolder = Join-Path -Path $repoPath -ChildPath 'logs/git-sync'
+            # Keep repository logs alongside the bundle to avoid dirtying the clone
+            $repoLogFolder = Join-Path -Path $Bundle.BundlePath -ChildPath 'logs/repository'
             $repoLogPath = Join-Path -Path $repoLogFolder -ChildPath 'import.log'
             $repoHeading = "Import started at $(Get-Date -Format o)"
             $repoLogWriter = Start-ImportLog -Path $repoLogPath -Heading $repoHeading
@@ -865,13 +942,18 @@ function Invoke-BundleImport {
             LogPath         = $bundleLogPath
             RepositoryLog   = $repoLogPath
             Error           = $null
+            Skipped         = $false
         }
+
+        Write-BundleStatus -Bundle $Bundle -Status 'success' -TargetPath $repoPath -Message 'Import completed successfully.' -LogPath $bundleLogPath
     }
     catch {
         $errorMessage = "ERROR: $($_.Exception.Message)"
         $logFanout.Add($errorMessage)
         $_.Exception.Data['GitSyncImportLogPath'] = $bundleLogPath
         if ($repoLogPath) { $_.Exception.Data['GitSyncRepoImportLogPath'] = $repoLogPath }
+        $recordedPath = if ($repoPath) { $repoPath } else { $TargetPath }
+        Write-BundleStatus -Bundle $Bundle -Status 'failure' -TargetPath $recordedPath -Message $_.Exception.Message -LogPath $bundleLogPath
         throw
     }
     finally {
@@ -895,6 +977,46 @@ foreach ($folder in $bundleFolders) {
         $bundle = Read-BundleMetadata -BundleFolder $folder
         $effectiveRoot = if ($RepositoryRoot) { $RepositoryRoot } else { $null }
         $targetPath = Resolve-TargetPath -Bundle $bundle -RootOverride $effectiveRoot
+
+        $statusInfo = Read-BundleStatus -Bundle $bundle
+
+        if ($statusInfo -and $statusInfo.status -eq 'failure' -and $statusInfo.targetPath -and [System.String]::Equals($statusInfo.targetPath, $targetPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $targetPath)) {
+            Write-Host "Detected previous failed restore; removing $targetPath"
+            try {
+                Remove-Item -LiteralPath $targetPath -Recurse -Force -ErrorAction Stop
+            }
+            catch {
+                Write-Warning "Failed to remove '$targetPath' prior to retry: $($_.Exception.Message)"
+            }
+        }
+
+        if ($WhenExists -eq 'Replace' -and (Test-Path -LiteralPath $targetPath)) {
+            Write-Host "Replacing existing repository at $targetPath"
+            try {
+                Remove-Item -LiteralPath $targetPath -Recurse -Force -ErrorAction Stop
+            }
+            catch {
+                throw "Unable to remove existing repository at '$targetPath': $($_.Exception.Message)"
+            }
+        }
+
+        if ($Resume -and $statusInfo -and $statusInfo.status -eq 'success' -and $statusInfo.targetPath -and [System.String]::Equals($statusInfo.targetPath, $targetPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $targetPath)) {
+            Write-Host "Skipping import for $($bundle.Metadata.repositoryName); previous restore succeeded at $targetPath."
+            $summary += [pscustomobject]@{
+                Repository      = $bundle.Metadata.repositoryName
+                TargetPath      = $targetPath
+                BackupPath      = $null
+                PatchApplied    = $false
+                FilesRestored   = 0
+                StashesRestored = 0
+                StashFailures   = @()
+                LogPath         = $statusInfo.logPath
+                RepositoryLog   = $null
+                Error           = $null
+                Skipped         = $true
+            }
+            continue
+        }
 
         $mirrorPath = Resolve-MirrorPath -Bundle $bundle -CliGitCacheRoot $GitCacheRoot
 
@@ -940,6 +1062,7 @@ foreach ($folder in $bundleFolders) {
             LogPath         = $bundleLogPath
             RepositoryLog   = $repoLogPath
             Error           = $_.Exception.Message
+            Skipped         = $false
         }
     }
 }
@@ -949,6 +1072,14 @@ Write-Host 'Import summary:'
 foreach ($item in $summary) {
     if (-not $item -or $item.PSObject.Properties.Match('Error').Count -eq 0) {
         Write-Warning 'Summary entry missing expected metadata.'
+        continue
+    }
+
+    if ($item.Skipped) {
+        Write-Host " - $($item.Repository): SKIPPED (already restored)"
+        if ($item.LogPath) {
+            Write-Host "   Last log: $($item.LogPath)"
+        }
         continue
     }
 

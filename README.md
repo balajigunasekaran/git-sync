@@ -22,6 +22,11 @@ pwsh ./backup.ps1 `
 		-ExportRoot 'E:\GitSyncBackups' `
 		-RemoteName 'origin'
 
+# Discover repositories under a common root (single directory depth)
+pwsh ./backup.ps1 `
+	-RepositoryRoot 'D:\source\leadsquared-core-platform' `
+	-ExportRoot 'E:\GitSyncBackups'
+
 # Include multiple ignored folders (per repo or glob paths)
 pwsh ./backup.ps1 `
 	-RepositoryPath 'D:\source\leadsquared-core-platform\lsq-platform-dotnetcore-v1api' `
@@ -60,6 +65,23 @@ pwsh ./restore.ps1 `
 	-ExportRoot 'E:\GitSyncBackups\my-app' `
 	-RepositoryRoot 'D:\Worktree' `
 	-GitCacheRoot 'D:\git-cache'
+
+# Skip bundles that already succeeded (default behavior)
+pwsh ./restore.ps1 `
+	-ExportRoot 'E:\GitSyncBackups' `
+	-RepositoryRoot 'D:\Worktree'
+
+# Replace an existing repository folder before restoring
+pwsh ./restore.ps1 `
+	-ExportRoot 'E:\GitSyncBackups' `
+	-RepositoryRoot 'D:\Worktree' `
+	-WhenExists Replace
+
+# Force all bundles to re-run even if a prior restore succeeded
+pwsh ./restore.ps1 `
+	-ExportRoot 'E:\GitSyncBackups' `
+	-RepositoryRoot 'D:\Worktree' `
+	-Resume:$false
 ```
 
 Restore will:
@@ -70,10 +92,15 @@ Restore will:
 - Create a backup of the cloned repo under `<bundle>/backups/` unless `-SkipBackup` is specified
 - Write a repository-side log at `<restored repo>/logs/git-sync/import.log` for quick inspection after import
 - Reset the freshly cloned repository to the recorded branch/commit before replaying working tree changes
+- Persist a status file at `<bundle>/logs/import-status.json` summarizing the last restore outcome so `-Resume` can skip already-imported bundles and failed runs are automatically cleaned up before retrying
 
 ## Additional Notes
 - `backup.ps1` defaults to remote name `origin` when not provided.
+- `backup.ps1` accepts `-RepositoryRoot` to auto-discover top-level directories that contain a `.git` folder; combine with `-RepositoryPath` when you need to mix explicit and discovered repos.
 - `backup.ps1` can narrow ignored content using `-IgnoredIncludePattern` to copy only the ignored paths you specify.
+- `restore.ps1` skips bundles that already restored successfully by default; pass `-Resume:$false` to force re-importing everything.
+- `restore.ps1` automatically deletes leftover repositories from failed restores and honors `-WhenExists Replace` when you want to forcefully rebuild even if a directory is present.
+- `restore.ps1` captures the branch and commit for both the working tree diff and every stash; during restore it temporarily checks out that recorded context before applying each patch to minimize conflicts.
 - `restore.ps1` can seed clones from a local Git cache via `-GitCacheRoot` (defaults to `%TEMP%\git-sync-cache`); when a cache is missing it creates a bare mirror automatically, refreshes existing mirrors, and then repoints the restored remote to the original URL. Mirror locations embedded in `metadata.json` are also honored.
 - Both scripts rely entirely on bundle metadata and command-line parameters—there is no config file support.
 - Both scripts emit summary information to the console and detailed logs inside each bundle.
