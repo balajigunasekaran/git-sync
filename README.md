@@ -27,12 +27,15 @@ pwsh ./backup.ps1 `
 	-RepositoryRoot 'D:\source\leadsquared-core-platform' `
 	-ExportRoot 'E:\GitSyncBackups'
 
-# Include multiple ignored folders (per repo or glob paths)
+# Include specific ignored folders and exclude heavyweight subtrees
 pwsh ./backup.ps1 `
 	-RepositoryPath 'D:\source\leadsquared-core-platform\lsq-platform-dotnetcore-v1api' `
 	-IgnoredIncludePattern \
 		'MX.Radon.Rest.Service.Core/bin/Debug/net8.0/publish/**', \
-		'PlatformDependencies/**'
+		'PlatformDependencies/**' `
+	-IgnoredExcludePattern \
+		'**/node_modules/**', \
+		'**/logs/**'
 
 # Archive the previous export before writing a new bundle
 pwsh ./backup.ps1 `
@@ -97,7 +100,8 @@ Restore will:
 ## Additional Notes
 - `backup.ps1` defaults to remote name `origin` when not provided.
 - `backup.ps1` accepts `-RepositoryRoot` to auto-discover top-level directories that contain a `.git` folder; combine with `-RepositoryPath` when you need to mix explicit and discovered repos.
-- `backup.ps1` can narrow ignored content using `-IgnoredIncludePattern` to copy only the ignored paths you specify.
+- `backup.ps1` can narrow ignored content using `-IgnoredIncludePattern` and can subtract glob exclusions with `-IgnoredExcludePattern`.
+- `backup.ps1` gathers ignored entries directly from the filesystem by default (faster for huge ignored trees); add `-UseGitIgnoredEnumeration` to fall back to the previous `git ls-files --ignored` pipeline.
 - `restore.ps1` skips bundles that already restored successfully by default; pass `-Resume:$false` to force re-importing everything.
 - `restore.ps1` automatically archives leftover repositories from failed restores (and when `-WhenExists Replace` is used) by renaming the existing folder with a timestamp, preserving the previous state for inspection.
 - `restore.ps1` captures the branch and commit for both the working tree diff and every stash; during restore it temporarily checks out that recorded context before applying each patch to minimize conflicts.

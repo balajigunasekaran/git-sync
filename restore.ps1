@@ -47,6 +47,30 @@ function Invoke-WithSuppressedProgress {
     }
 }
 
+function Write-ConsoleMessage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [ValidateSet('Default', 'Info', 'Success', 'Warning', 'Error', 'Highlight')]
+        [string]$Style = 'Default'
+    )
+
+    $color = switch ($Style) {
+        'Info' { 'Cyan' }
+        'Success' { 'Green' }
+        'Warning' { 'Yellow' }
+        'Error' { 'Red' }
+        'Highlight' { 'Magenta' }
+        default { $null }
+    }
+
+    $params = @{ Object = $Message }
+    if ($color) {
+        $params['ForegroundColor'] = $color
+    }
+
+    Write-Host @params
+}
+
 function Move-PathWithTimestamp {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -287,7 +311,7 @@ function New-GitCacheMirror {
     }
 
     Initialize-Directory -Path (Split-Path -Path $mirrorFolder -Parent) | Out-Null
-    Write-Host "Seeding Git cache mirror at $mirrorFolder"
+    Write-ConsoleMessage -Message "Seeding Git cache mirror at $mirrorFolder" -Style 'Info'
     try {
         Invoke-GitCommand -RepositoryPath (Split-Path -Path $mirrorFolder -Parent) -Arguments @('clone', '--mirror', $RemoteUrl, $mirrorFolder) | Out-Null
     }
@@ -581,16 +605,16 @@ function Initialize-Repository {
     $remoteUrl = $Bundle.Metadata.repositoryUrl
 
     if ($MirrorPath) {
-        $cloneMessage = "Cloning from mirror $MirrorPath to $TargetPath"
-        Write-Host $cloneMessage
+    $cloneMessage = "Cloning from mirror $MirrorPath to $TargetPath"
+    Write-ConsoleMessage -Message $cloneMessage -Style 'Info'
         Add-LogEntry -Log $Log -Message $cloneMessage
         Invoke-GitCommand -RepositoryPath $parent -Arguments @('clone', $MirrorPath, $TargetPath) -Log $Log | Out-Null
 
         Invoke-GitCommand -RepositoryPath $TargetPath -Arguments @('remote', 'set-url', $remoteName, $remoteUrl) -Log $Log | Out-Null
     }
     else {
-        $cloneMessage = "Cloning $remoteUrl to $TargetPath"
-        Write-Host $cloneMessage
+    $cloneMessage = "Cloning $remoteUrl to $TargetPath"
+    Write-ConsoleMessage -Message $cloneMessage -Style 'Info'
         Add-LogEntry -Log $Log -Message $cloneMessage
         Invoke-GitCommand -RepositoryPath $parent -Arguments @('clone', $remoteUrl, $TargetPath) -Log $Log | Out-Null
     }
@@ -977,7 +1001,7 @@ function Invoke-StashRestore {
             $patchPath = if ($stash.patchPath) { [string]$stash.patchPath } else { $null }
             $stashLabel = if ($identifier -and $patchPath) { "$identifier ($patchPath)" } elseif ($identifier) { $identifier } elseif ($patchPath) { $patchPath } else { 'stash' }
             Add-LogEntry -Log $Log -Message "Stash restore starting: $stashLabel"
-            Write-Host "[stash] starting: $stashLabel"
+            Write-ConsoleMessage -Message "[stash] starting: $stashLabel" -Style 'Info'
             $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $stash.patchPath
             $snapshot = $null
             $contextLabel = "stash '$($stash.patchPath)'"
@@ -988,7 +1012,7 @@ function Invoke-StashRestore {
                 if ($patchResult.AlreadyApplied) {
                     Write-Verbose "Stash patch '$($stash.patchPath)' already present; continuing."
                     Add-LogEntry -Log $Log -Message "Stash restore skipped (already present): $stashLabel"
-                    Write-Host "[stash] already present: $stashLabel"
+                    Write-ConsoleMessage -Message "[stash] already present: $stashLabel" -Style 'Warning'
                 }
 
                 if ($stash.createdOn) { $snapshot = Set-GitTimestampEnvironment -Timestamp $stash.createdOn }
@@ -996,14 +1020,14 @@ function Invoke-StashRestore {
                 Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('stash', 'push', '--include-untracked', '-m', $stashMessage) -Log $Log | Out-Null
                 $restored++
                 Add-LogEntry -Log $Log -Message "Stash restore succeeded: $stashLabel"
-                Write-Host "[stash] succeeded: $stashLabel"
+                Write-ConsoleMessage -Message "[stash] succeeded: $stashLabel" -Style 'Success'
             }
             catch {
                 $failureMessage = "Failed to restore stash '$($stash.patchPath)' from '$absolute': $($_.Exception.Message)"
                 Write-Warning $failureMessage
                 $failures.Add($failureMessage)
                 Add-LogEntry -Log $Log -Message "Stash restore failed: $stashLabel"
-                Write-Warning "[stash] failed: $stashLabel"
+                Write-ConsoleMessage -Message "[stash] failed: $stashLabel" -Style 'Error'
                 Restore-WorkingTreeState -RepositoryPath $RepositoryPath
             }
             finally {
@@ -1110,6 +1134,14 @@ function Invoke-BundleImport {
             if ($filesRestored -gt 0) { $logFanout.Add("Files restored: $filesRestored") }
         }
 
+        $logFanout.Add('Import summary table:')
+        $logFanout.Add('| Metric            | Value |')
+        $logFanout.Add('|-------------------|-------|')
+        $logFanout.Add("| Stashes recreated | $stashesRestored |")
+        $logFanout.Add("| Working patch     | $patchApplied |")
+        $logFanout.Add("| Files restored    | $filesRestored |")
+        $logFanout.Add("| Stash failures    | $($stashFailureMessages.Count) |")
+
         $logFanout.Add("Import finished at $(Get-Date -Format o)")
 
         $result = [pscustomobject]@{
@@ -1162,11 +1194,11 @@ foreach ($folder in $bundleFolders) {
         $statusInfo = Read-BundleStatus -Bundle $bundle
 
         if ($statusInfo -and $statusInfo.status -eq 'failure' -and $statusInfo.targetPath -and [System.String]::Equals($statusInfo.targetPath, $targetPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $targetPath)) {
-            Write-Host "Detected previous failed restore; archiving $targetPath"
+            Write-ConsoleMessage -Message "Detected previous failed restore; archiving $targetPath" -Style 'Warning'
             try {
                 $archivedPath = Move-PathWithTimestamp -Path $targetPath
                 if ($archivedPath) {
-                    Write-Host "Archived previous restore to $archivedPath"
+                    Write-ConsoleMessage -Message "Archived previous restore to $archivedPath" -Style 'Info'
                 }
             }
             catch {
@@ -1175,11 +1207,11 @@ foreach ($folder in $bundleFolders) {
         }
 
         if ($WhenExists -eq 'Replace' -and (Test-Path -LiteralPath $targetPath)) {
-            Write-Host "Replacing existing repository at $targetPath"
+            Write-ConsoleMessage -Message "Replacing existing repository at $targetPath" -Style 'Warning'
             try {
                 $archivedPath = Move-PathWithTimestamp -Path $targetPath
                 if ($archivedPath) {
-                    Write-Host "Archived existing repository to $archivedPath"
+                    Write-ConsoleMessage -Message "Archived existing repository to $archivedPath" -Style 'Info'
                 }
                 else {
                     throw "Archive target path could not be determined."
@@ -1191,7 +1223,7 @@ foreach ($folder in $bundleFolders) {
         }
 
         if ($Resume -and $statusInfo -and $statusInfo.status -eq 'success' -and $statusInfo.targetPath -and [System.String]::Equals($statusInfo.targetPath, $targetPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $targetPath)) {
-            Write-Host "Skipping import for $($bundle.Metadata.repositoryName); previous restore succeeded at $targetPath."
+            Write-ConsoleMessage -Message "Skipping import for $($bundle.Metadata.repositoryName); previous restore succeeded at $targetPath." -Style 'Info'
             $summary += [pscustomobject]@{
                 Repository      = $bundle.Metadata.repositoryName
                 TargetPath      = $targetPath
@@ -1223,7 +1255,7 @@ foreach ($folder in $bundleFolders) {
         }
         $summary += $result
         if ($result -and $result.PSObject.Properties.Match('Repository').Count -gt 0) {
-            Write-Host "Import completed: $($result.Repository)"
+            Write-ConsoleMessage -Message "Import completed: $($result.Repository)" -Style 'Success'
         }
         else {
             $resultType = if ($result) { $result.GetType().FullName } else { 'null' }
@@ -1256,7 +1288,8 @@ foreach ($folder in $bundleFolders) {
 }
 
 Write-Host ''
-Write-Host 'Import summary:'
+Write-ConsoleMessage -Message 'Import summary:' -Style 'Highlight'
+$consoleRows = [System.Collections.Generic.List[pscustomobject]]::new()
 foreach ($item in $summary) {
     if (-not $item -or $item.PSObject.Properties.Match('Error').Count -eq 0) {
         Write-Warning 'Summary entry missing expected metadata.'
@@ -1264,20 +1297,20 @@ foreach ($item in $summary) {
     }
 
     if ($item.Skipped) {
-        Write-Host " - $($item.Repository): SKIPPED (already restored)"
+    Write-ConsoleMessage -Message " - $($item.Repository): SKIPPED (already restored)" -Style 'Info'
         if ($item.LogPath) {
-            Write-Host "   Last log: $($item.LogPath)"
+            Write-ConsoleMessage -Message "   Last log: $($item.LogPath)" -Style 'Info'
         }
         continue
     }
 
     if ($item.Error) {
-        Write-Host " - $($item.Repository): FAILED - $($item.Error)"
+    Write-ConsoleMessage -Message " - $($item.Repository): FAILED - $($item.Error)" -Style 'Error'
     }
     else {
-        Write-Host " - $($item.Repository): stashes=$($item.StashesRestored) files=$($item.FilesRestored) patch=$($item.PatchApplied)"
+    Write-ConsoleMessage -Message " - $($item.Repository): stashes=$($item.StashesRestored) files=$($item.FilesRestored) patch=$($item.PatchApplied)" -Style 'Success'
         if ($item.RepositoryLog) {
-            Write-Host "   Log: $($item.RepositoryLog)"
+            Write-ConsoleMessage -Message "   Log: $($item.RepositoryLog)" -Style 'Info'
         }
         $stashWarnings = @()
         if ($item.PSObject.Properties.Match('StashFailures').Count -gt 0 -and $null -ne $item.StashFailures) {
@@ -1286,9 +1319,50 @@ foreach ($item in $summary) {
 
         if ($stashWarnings.Count -gt 0) {
             foreach ($warning in $stashWarnings) {
-                Write-Host "   Warning: $warning"
+                Write-ConsoleMessage -Message "   Warning: $warning" -Style 'Warning'
             }
         }
+    }
+
+    $statusLabel = if ($item.Error) {
+        'FAILED'
+    }
+    elseif ($item.Skipped) {
+        'SKIPPED'
+    }
+    else {
+        'OK'
+    }
+
+    $consoleRows.Add([pscustomobject]@{
+        Repository = $item.Repository
+        Status     = $statusLabel
+        Stashes    = $item.StashesRestored
+        Files      = $item.FilesRestored
+        Patch      = $item.PatchApplied
+    })
+}
+
+if ($consoleRows.Count -gt 0) {
+    $nameLengths = $consoleRows | ForEach-Object { ($_.Repository ?? '').Length }
+    $nameWidth = if ($nameLengths) {
+        [Math]::Max(10, ($nameLengths | Measure-Object -Maximum).Maximum)
+    }
+    else { 10 }
+
+    $header = "{0} | {1} | {2} | {3} | {4}" -f 'Repository'.PadRight($nameWidth), 'Status'.PadRight(7), 'Stashes'.PadLeft(7), 'Files'.PadLeft(5), 'Patch'.PadLeft(5)
+    $separator = ('-' * $nameWidth) + '-|--------|---------|-------|-----'
+    Write-ConsoleMessage -Message 'Summary table:' -Style 'Highlight'
+    Write-ConsoleMessage -Message $header -Style 'Info'
+    Write-ConsoleMessage -Message $separator -Style 'Info'
+    foreach ($row in $consoleRows) {
+        $line = "{0} | {1} | {2} | {3} | {4}" -f ($row.Repository ?? '').PadRight($nameWidth), $row.Status.PadRight(7), ($row.Stashes ?? 0).ToString().PadLeft(7), ($row.Files ?? 0).ToString().PadLeft(5), ($row.Patch ? 'True' : 'False').PadLeft(5)
+        $style = switch ($row.Status) {
+            'FAILED' { 'Error' }
+            'SKIPPED' { 'Warning' }
+            default { 'Success' }
+        }
+        Write-ConsoleMessage -Message $line -Style $style
     }
 }
 

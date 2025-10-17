@@ -9,12 +9,38 @@ param(
     [string]$RemoteName,
     [switch]$ExcludeUntracked,
     [switch]$ExcludeIgnored,
+    [switch]$ExcludeStashes,
     [string[]]$IgnoredIncludePattern,
+    [string[]]$IgnoredExcludePattern,
     [switch]$ArchiveExisting
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Write-ConsoleMessage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [ValidateSet('Default', 'Info', 'Success', 'Warning', 'Error', 'Highlight')]
+        [string]$Style = 'Default'
+    )
+
+    $color = switch ($Style) {
+        'Info' { 'Cyan' }
+        'Success' { 'Green' }
+        'Warning' { 'Yellow' }
+        'Error' { 'Red' }
+        'Highlight' { 'Magenta' }
+        default { $null }
+    }
+
+    $params = @{ Object = $Message }
+    if ($color) {
+        $params['ForegroundColor'] = $color
+    }
+
+    Write-Host @params
+}
 
 function Resolve-Settings {
     param(
@@ -24,8 +50,10 @@ function Resolve-Settings {
         [string]$CliRemoteName,
         [switch]$CliExcludeUntracked,
         [switch]$CliExcludeIgnored,
-        [string[]]$CliIgnoredIncludePattern,
-        [switch]$CliArchiveExisting
+    [switch]$CliExcludeStashes,
+    [string[]]$CliIgnoredIncludePattern,
+    [string[]]$CliIgnoredExcludePattern,
+    [switch]$CliArchiveExisting
     )
 
     $repositories = @()
@@ -59,7 +87,12 @@ function Resolve-Settings {
 
     $includeIgnored = -not $CliExcludeIgnored.IsPresent
 
+    $includeStashes = -not $CliExcludeStashes.IsPresent
+
     $ignoredIncludePatterns = if ($CliIgnoredIncludePattern) { $CliIgnoredIncludePattern }
+        else { @() }
+
+    $ignoredExcludePatterns = if ($CliIgnoredExcludePattern) { $CliIgnoredExcludePattern }
         else { @() }
 
     $archiveExisting = $CliArchiveExisting.IsPresent
@@ -70,7 +103,9 @@ function Resolve-Settings {
         RemoteName              = $remoteName
         IncludeUntracked        = $includeUntracked
         IncludeIgnored          = $includeIgnored
+        IncludeStashes          = $includeStashes
         IgnoredIncludePatterns  = @($ignoredIncludePatterns)
+        IgnoredExcludePatterns  = @($ignoredExcludePatterns)
         ArchiveExisting         = $archiveExisting
     }
 }
@@ -346,6 +381,122 @@ function Select-FilteredPaths {
     return @($result | Where-Object { $_ })
 }
 
+function New-WildcardPatternList {
+    param([string[]]$Patterns)
+
+    $patternArray = @($Patterns) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    if ($patternArray.Count -eq 0) { return @() }
+
+    $list = [System.Collections.Generic.List[System.Management.Automation.WildcardPattern]]::new()
+    foreach ($pattern in $patternArray) {
+        $list.Add([System.Management.Automation.WildcardPattern]::new($pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase))
+    }
+
+    return $list.ToArray()
+}
+
+function Test-WildcardMatch {
+    param(
+        [string]$Value,
+        [System.Management.Automation.WildcardPattern[]]$Patterns
+    )
+
+    if ($null -eq $Patterns) { return $false }
+    foreach ($pattern in @($Patterns)) {
+        if ($null -eq $pattern) { continue }
+        if ($pattern.IsMatch($Value)) { return $true }
+    }
+    return $false
+}
+
+function Test-WildcardMatchWithAncestors {
+    param(
+        [string]$NormalizedPath,
+        [System.Management.Automation.WildcardPattern[]]$Patterns
+    )
+
+    if (-not $Patterns -or $Patterns.Count -eq 0) { return $false }
+
+    if (Test-WildcardMatch -Value $NormalizedPath -Patterns $Patterns) { return $true }
+
+    if ([string]::IsNullOrEmpty($NormalizedPath)) { return $false }
+
+    $segments = $NormalizedPath -split '/'
+    if ($segments.Length -le 1) { return $false }
+
+    for ($i = 0; $i -lt $segments.Length - 1; $i++) {
+        $prefix = ($segments[0..$i] -join '/')
+        if ([string]::IsNullOrEmpty($prefix)) { continue }
+        $candidate = "$prefix/"
+        if (Test-WildcardMatch -Value $candidate -Patterns $Patterns) { return $true }
+    }
+
+    return $false
+}
+
+function Get-FilesystemIgnoredPaths {
+    param(
+        [string]$RepositoryPath,
+        [System.Management.Automation.WildcardPattern[]]$IncludePatterns,
+        [System.Management.Automation.WildcardPattern[]]$ExcludePatterns
+    )
+
+    $includeArray = @($IncludePatterns) | Where-Object { $_ }
+    if ($includeArray.Count -eq 0) { return @() }
+
+    $excludeArray = @($ExcludePatterns) | Where-Object { $_ }
+
+    $results = [System.Collections.Generic.List[string]]::new()
+
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($RepositoryPath)
+
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+
+        $relativeDir = if ($current -eq $RepositoryPath) { '' }
+            else { [System.IO.Path]::GetRelativePath($RepositoryPath, $current) }
+
+        $normalizedDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) { '' }
+            else { ($relativeDir -replace '\\', '/') + '/' }
+
+        if ($normalizedDir) {
+            if (Test-WildcardMatchWithAncestors -NormalizedPath $normalizedDir -Patterns $excludeArray) {
+                continue
+            }
+        }
+
+        try {
+            foreach ($directory in [System.IO.Directory]::EnumerateDirectories($current)) {
+                $stack.Push($directory)
+            }
+        }
+        catch {
+            continue
+        }
+
+        try {
+            foreach ($file in [System.IO.Directory]::EnumerateFiles($current)) {
+                $relativePath = [System.IO.Path]::GetRelativePath($RepositoryPath, $file)
+                if ([string]::IsNullOrWhiteSpace($relativePath)) { continue }
+
+                $normalized = $relativePath -replace '\\', '/'
+
+                if (-not (Test-WildcardMatchWithAncestors -NormalizedPath $normalized -Patterns $includeArray)) { continue }
+                if (Test-WildcardMatchWithAncestors -NormalizedPath $normalized -Patterns $excludeArray) { continue }
+
+                $results.Add($relativePath) | Out-Null
+            }
+        }
+        catch {
+            continue
+        }
+    }
+
+    if ($results.Count -eq 0) { return @() }
+    return $results.ToArray()
+}
+
 function New-RollingLogDisplay {
     param(
         [string]$Label,
@@ -407,11 +558,19 @@ function Start-ExportLog {
     Initialize-Directory -Path $logFolder | Out-Null
     $logPath = Join-Path -Path $logFolder -ChildPath 'export.log'
 
-    $stream = New-Object System.IO.StreamWriter($logPath, $false, [System.Text.Encoding]::ASCII)
+    # Open the log with relaxed sharing so a half-finished export does not hard-lock the file.
+    $fileStream = [System.IO.FileStream]::new(
+        $logPath,
+        [System.IO.FileMode]::Create,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::Read -bor [System.IO.FileShare]::Write -bor [System.IO.FileShare]::Delete
+    )
+    $stream = New-Object System.IO.StreamWriter($fileStream, [System.Text.Encoding]::ASCII)
 
     $log = [pscustomobject]@{
         Path   = $logPath
         Stream = $stream
+        FileStream = $fileStream
     }
 
     $log | Add-Member -MemberType ScriptMethod -Name WriteLine -Value {
@@ -426,6 +585,10 @@ function Start-ExportLog {
         if ($this.Stream) {
             $this.Stream.Dispose()
             $this.Stream = $null
+        }
+        if ($this.FileStream) {
+            $this.FileStream.Dispose()
+            $this.FileStream = $null
         }
     }
 
@@ -545,14 +708,14 @@ function Initialize-ExportDestination {
 
     if (Test-Path -LiteralPath $targetFolder) {
         if ($ArchiveExisting) {
-            Write-Host '  Archiving previous export...'
+            Write-ConsoleMessage -Message '  Archiving previous export...' -Style 'Warning'
             $archivedPath = Save-RepositoryArchive -SourcePath $targetFolder -ExportRoot $ExportRoot -RepositoryName $Context.Name
-            Write-Host "  Existing export archived to $archivedPath"
+            Write-ConsoleMessage -Message "  Existing export archived to $archivedPath" -Style 'Info'
         }
         else {
-            Write-Host '  Clearing previous export...'
+            Write-ConsoleMessage -Message '  Clearing previous export...' -Style 'Warning'
             Remove-Item -LiteralPath $targetFolder -Recurse -Force
-            Write-Host '  Previous export removed.'
+            Write-ConsoleMessage -Message '  Previous export removed.' -Style 'Info'
             $clearedExisting = $true
         }
     }
@@ -576,7 +739,7 @@ function Export-UntrackedFiles {
 
     if (-not $IncludeUntracked) { return @() }
 
-    Write-Host '  Collecting untracked files...'
+    Write-ConsoleMessage -Message '  Collecting untracked files...' -Style 'Info'
     $untracked = Get-RelativePaths -RepositoryPath $Context.Path -Arguments @('ls-files', '--others', '--exclude-standard')
     $Log.WriteLine("Untracked candidate count: $(@($untracked).Count)")
 
@@ -585,11 +748,11 @@ function Export-UntrackedFiles {
         Initialize-Directory -Path $destination | Out-Null
         $copied = Copy-RepositoryItems -RepositoryPath $Context.Path -RelativePaths $untracked -DestinationRoot $destination -LogWriter $Log
         $Log.WriteLine("Untracked files copied: $copied")
-        Write-Host "  Untracked files copied: $copied"
+    Write-ConsoleMessage -Message "  Untracked files copied: $copied" -Style 'Success'
     }
     else {
         $Log.WriteLine('No untracked files detected.')
-        Write-Host '  No untracked files detected.'
+    Write-ConsoleMessage -Message '  No untracked files detected.' -Style 'Info'
     }
 
     return @($untracked | Where-Object { $_ })
@@ -601,36 +764,60 @@ function Export-IgnoredFiles {
         [string]$TargetFolder,
         [bool]$IncludeIgnored,
         [string[]]$IncludePatterns,
+        [string[]]$ExcludePatterns,
         $Log
     )
 
     if (-not $IncludeIgnored) { return @() }
 
-    Write-Host '  Selecting ignored files for include patterns...'
-    $ignoredAll = Get-RelativePaths -RepositoryPath $Context.Path -Arguments @('ls-files', '--others', '-i', '--exclude-standard')
-    $Log.WriteLine("Ignored candidate count: $(@($ignoredAll).Count)")
-    if ($IncludePatterns -and $IncludePatterns.Count -gt 0) {
-        $Log.WriteLine("Ignored include patterns: $($IncludePatterns -join ', ')")
+    $includePatternValues = @($IncludePatterns) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $excludePatternValues = @($ExcludePatterns) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+    if ($includePatternValues.Count -eq 0) {
+        $Log.WriteLine('Ignored include patterns: <none specified>')
+        Write-ConsoleMessage -Message '  No ignored include patterns were provided.' -Style 'Info'
+        return @()
+    }
+
+    Write-ConsoleMessage -Message '  Selecting ignored files for include patterns...' -Style 'Info'
+
+    $includeWildcards = New-WildcardPatternList -Patterns $includePatternValues
+    $excludeWildcards = New-WildcardPatternList -Patterns $excludePatternValues
+
+    $Log.WriteLine('Ignored enumeration mode: filesystem')
+
+    $Log.WriteLine("Ignored include patterns: $($includePatternValues -join ', ')")
+    if ($excludePatternValues.Count -gt 0) {
+        $Log.WriteLine("Ignored exclude patterns: $($excludePatternValues -join ', ')")
     }
     else {
-        $Log.WriteLine('Ignored include patterns: <none specified>')
+        $Log.WriteLine('Ignored exclude patterns: <none specified>')
     }
 
-    $ignored = Select-FilteredPaths -Paths $ignoredAll -IncludePatterns $IncludePatterns
-    $Log.WriteLine("Ignored after filtering: $(@($ignored).Count)")
+    $filesystemMatches = @(Get-FilesystemIgnoredPaths -RepositoryPath $Context.Path -IncludePatterns $includeWildcards -ExcludePatterns $excludeWildcards)
+    $Log.WriteLine("Filesystem matches before dedupe: $($filesystemMatches.Count)")
 
-    if ($ignored) {
+    if ($filesystemMatches.Count -eq 0) {
+        $Log.WriteLine('No ignored files detected via filesystem enumeration.')
+        Write-ConsoleMessage -Message '  No ignored files matched include patterns.' -Style 'Info'
+        return @()
+    }
+
+    $ignored = @($filesystemMatches | Sort-Object -Unique)
+    $Log.WriteLine("Ignored entries retained after filesystem filter: $(@($ignored).Count)")
+
+    if (@($ignored).Count -gt 0) {
         $destination = Join-Path -Path $TargetFolder -ChildPath 'files/ignored'
         Initialize-Directory -Path $destination | Out-Null
-        Write-Host '  Exporting included files...'
+        Write-ConsoleMessage -Message '  Exporting included files...' -Style 'Info'
         $rollingLog = New-RollingLogDisplay -Label 'Exported files' -MaxEntries 5
         $copied = Copy-RepositoryItems -RepositoryPath $Context.Path -RelativePaths $ignored -DestinationRoot $destination -RollingLog $rollingLog -LogWriter $Log
         $Log.WriteLine("Ignored files copied: $copied")
-        Write-Host "  Ignored files copied: $copied"
+        Write-ConsoleMessage -Message "  Ignored files copied: $copied" -Style 'Success'
     }
     else {
         $Log.WriteLine('No ignored files detected.')
-        Write-Host '  No ignored files matched include patterns.'
+        Write-ConsoleMessage -Message '  No ignored files matched include patterns.' -Style 'Info'
     }
 
     return @($ignored | Where-Object { $_ })
@@ -670,7 +857,9 @@ function Export-RepositoryState {
         [string]$ExportRoot,
         [bool]$IncludeUntracked,
         [bool]$IncludeIgnored,
+        [bool]$IncludeStashes,
         [string[]]$IgnoredIncludePatterns,
+        [string[]]$IgnoredExcludePatterns,
         $LogWriter,
         [bool]$ArchiveExisting
     )
@@ -694,14 +883,23 @@ function Export-RepositoryState {
 
     $log.WriteLine("Export started at $(Get-Date -Format o)")
     $log.WriteLine("Source: $($Context.Path)")
-    Write-Host "  Exporting stashes..."
+    $log.WriteLine('Ignored enumeration mode: filesystem')
+    Write-ConsoleMessage -Message '  Using filesystem ignored enumeration.' -Style 'Info'
 
-    $stashes = @(Export-Stashes -RepositoryPath $Context.Path -PatchRoot $targetFolder)
-    $log.WriteLine("Stashes exported: $($stashes.Count)")
-    foreach ($stash in $stashes) {
-        $log.WriteLine("  STASH PATCH: $($stash.identifier) -> $($stash.patchPath)")
+    $stashes = @()
+    if ($IncludeStashes) {
+        Write-ConsoleMessage -Message '  Exporting stashes...' -Style 'Info'
+        $stashes = @(Export-Stashes -RepositoryPath $Context.Path -PatchRoot $targetFolder)
+        $log.WriteLine("Stashes exported: $($stashes.Count)")
+        foreach ($stash in $stashes) {
+            $log.WriteLine("  STASH PATCH: $($stash.identifier) -> $($stash.patchPath)")
+        }
+        Write-ConsoleMessage -Message "  Stashes exported: $($stashes.Count)" -Style 'Success'
     }
-    Write-Host "  Stashes exported: $($stashes.Count)"
+    else {
+        $log.WriteLine('Stash export skipped by configuration.')
+        Write-ConsoleMessage -Message '  Stash export skipped.' -Style 'Info'
+    }
 
     $workingPatch = Export-WorkingTreePatch -RepositoryPath $Context.Path -PatchRoot $targetFolder -BranchName $Context.CurrentBranch -CommitId $Context.HeadCommit
     if ($workingPatch) {
@@ -710,10 +908,15 @@ function Export-RepositoryState {
     else {
         $log.WriteLine('Working tree had no changes.')
     }
-    Write-Host ($workingPatch ? "  Working tree patch captured." : "  Working tree had no changes.")
+    if ($workingPatch) {
+        Write-ConsoleMessage -Message '  Working tree patch captured.' -Style 'Success'
+    }
+    else {
+        Write-ConsoleMessage -Message '  Working tree had no changes.' -Style 'Info'
+    }
 
     $untracked = @(Export-UntrackedFiles -Context $Context -TargetFolder $targetFolder -IncludeUntracked:$IncludeUntracked -Log $log)
-    $ignored = @(Export-IgnoredFiles -Context $Context -TargetFolder $targetFolder -IncludeIgnored:$IncludeIgnored -IncludePatterns $IgnoredIncludePatterns -Log $log)
+    $ignored = @(Export-IgnoredFiles -Context $Context -TargetFolder $targetFolder -IncludeIgnored:$IncludeIgnored -IncludePatterns $IgnoredIncludePatterns -ExcludePatterns $IgnoredExcludePatterns -Log $log)
 
     $metadata = New-ExportMetadata -Context $Context -Stashes $stashes -WorkingPatch $workingPatch -Untracked $untracked -Ignored $ignored
 
@@ -723,7 +926,7 @@ function Export-RepositoryState {
     $metadataPath = Write-Metadata -Destination $targetFolder -Metadata $metadata
         $log.WriteLine("Metadata saved to $metadataPath")
         $logPath = $log.Path
-        Write-Host "  Metadata and logs saved."
+    Write-ConsoleMessage -Message '  Metadata and logs saved.' -Style 'Success'
 
         return [pscustomobject]@{
             Repository   = $Context.Name
@@ -750,20 +953,20 @@ function Export-RepositoryState {
     }
 }
 
-$settings = Resolve-Settings -CliRepositories $RepositoryPath -CliRepositoryRoots $RepositoryRoot -CliExportRoot $ExportRoot -CliRemoteName $RemoteName -CliExcludeUntracked:$ExcludeUntracked -CliExcludeIgnored:$ExcludeIgnored -CliIgnoredIncludePattern $IgnoredIncludePattern -CliArchiveExisting:$ArchiveExisting
+$settings = Resolve-Settings -CliRepositories $RepositoryPath -CliRepositoryRoots $RepositoryRoot -CliExportRoot $ExportRoot -CliRemoteName $RemoteName -CliExcludeUntracked:$ExcludeUntracked -CliExcludeIgnored:$ExcludeIgnored -CliExcludeStashes:$ExcludeStashes -CliIgnoredIncludePattern $IgnoredIncludePattern -CliIgnoredExcludePattern $IgnoredExcludePattern -CliArchiveExisting:$ArchiveExisting
 
 Initialize-Directory -Path $settings.ExportRoot | Out-Null
 
 $reports = @()
 foreach ($repo in $settings.Repositories) {
-    Write-Host "Starting export: $repo"
+    Write-ConsoleMessage -Message "Starting export: $repo" -Style 'Highlight'
     try {
         $context = Get-RepositoryContext -RepositoryPath $repo -RemoteName $settings.RemoteName
-        $result = Export-RepositoryState -Context $context -ExportRoot $settings.ExportRoot -IncludeUntracked:$settings.IncludeUntracked -IncludeIgnored:$settings.IncludeIgnored -IgnoredIncludePatterns $settings.IgnoredIncludePatterns -ArchiveExisting:$settings.ArchiveExisting
+    $result = Export-RepositoryState -Context $context -ExportRoot $settings.ExportRoot -IncludeUntracked:$settings.IncludeUntracked -IncludeIgnored:$settings.IncludeIgnored -IncludeStashes:$settings.IncludeStashes -IgnoredIncludePatterns $settings.IgnoredIncludePatterns -IgnoredExcludePatterns $settings.IgnoredExcludePatterns -ArchiveExisting:$settings.ArchiveExisting
         $reports += $result
-        Write-Host "Export completed: $repo"
-        Write-Host "  Bundle: $($result.ExportFolder)"
-        Write-Host "  Log: $($result.LogPath)"
+    Write-ConsoleMessage -Message "Export completed: $repo" -Style 'Success'
+    Write-ConsoleMessage -Message "  Bundle: $($result.ExportFolder)" -Style 'Info'
+    Write-ConsoleMessage -Message "  Log: $($result.LogPath)" -Style 'Info'
     }
     catch {
         Write-Error "Export failed for '$repo': $_"
@@ -776,7 +979,7 @@ foreach ($repo in $settings.Repositories) {
         if (-not $failureLog) {
             $failureLog = Write-FailureLog -ExportRoot $settings.ExportRoot -RepositoryPath $repo -ExistingLogPath $existingLog -ErrorMessage $_
         }
-        if ($failureLog) { Write-Host "  Failure log: $failureLog" }
+    if ($failureLog) { Write-ConsoleMessage -Message "  Failure log: $failureLog" -Style 'Warning' }
         $reports += [pscustomobject]@{
             Repository   = $repo
             ExportFolder = $null
@@ -792,7 +995,7 @@ foreach ($repo in $settings.Repositories) {
 }
 
 Write-Host ''
-Write-Host 'Export summary:'
+Write-ConsoleMessage -Message 'Export summary:' -Style 'Highlight'
 foreach ($report in $reports) {
     $hasError = $false
     if ($null -ne $report) {
@@ -802,9 +1005,9 @@ foreach ($report in $reports) {
     }
 
     if ($hasError) {
-        Write-Host " - $($report.Repository): FAILED - $($report.Error)"
+    Write-ConsoleMessage -Message " - $($report.Repository): FAILED - $($report.Error)" -Style 'Error'
     }
     else {
-        Write-Host " - $($report.Repository): stashes=$($report.Stashes) diff=$($report.WorkingDiff) untracked=$($report.Untracked) ignored=$($report.Ignored)"
+    Write-ConsoleMessage -Message " - $($report.Repository): stashes=$($report.Stashes) diff=$($report.WorkingDiff) untracked=$($report.Untracked) ignored=$($report.Ignored)" -Style 'Success'
     }
 }

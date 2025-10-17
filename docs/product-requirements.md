@@ -41,6 +41,7 @@ Developers need an automated way to export these states and rehydrate them on a 
    - Export stash list as patch files (include untracked data).
    - Export current working tree diff as patch, recording the branch and commit context used when generating the diff.
    - Copy untracked and ignored files into archive preserving relative paths.
+    - Allow opt-in filters for ignored content: include patterns to capture only specific ignored paths and exclude patterns to trim heavy subtrees (e.g., `node_modules`).
    - Allow configurable export root; default to current directory.
    - Support a root-directory scan mode that discovers immediate child folders containing Git repositories.
    - Timestamped backups for re-runs to avoid data loss.
@@ -81,6 +82,7 @@ Developers need an automated way to export these states and rehydrate them on a 
 - **Platform:** PowerShell 7+ on Windows.
 - **Dependencies:** Git CLI must be available in PATH.
 - **Performance:** Handle repositories up to ~5 GB efficiently; operations should stream rather than load entire repos into memory.
+- **Performance:** Enumerate ignored content directly from the filesystem (with wildcard filtering) by default, while offering an opt-in `git ls-files --ignored` fallback for troubleshooting.
 - **Reliability:** Operations must either complete fully or clearly report partial success with instructions.
 - **Security:** Never transmit data over network; all operations local. Warn when copying sensitive files.
 
