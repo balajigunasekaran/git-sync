@@ -59,12 +59,12 @@ Developers need an automated way to export these states and rehydrate them on a 
    - Batch operations over a list of repositories.
    - Produce summary report per repo indicating success/fail for each step.
    - Support resumable restores: skip bundles that already completed successfully by default, with an opt-out flag to re-run everything.
-   - Automatically remove partially restored directories from prior failed attempts before retrying.
-   - Offer an optional policy (e.g., `-WhenExists`) to remove existing repository folders—even after successful runs—before restoring.
+   - Automatically archive partially restored directories from prior failed attempts by renaming them with a timestamp before retrying.
+   - Offer an optional policy (e.g., `-WhenExists`) to archive existing repository folders—even after successful runs—by renaming them prior to restoring.
 
 6. **Safety & Logging**
    - Detailed logs (console + optional file) capturing Git output and decisions.
-   - Backup of target repo directory prior to destructive actions during import.
+   - Archive (rename) the target repository directory with a timestamp before any destructive import action so previous state remains inspectable.
 
 6. **Parameterization**
    - Provide explicit command-line switches for export root, remote name, skip flags, and archival behavior.

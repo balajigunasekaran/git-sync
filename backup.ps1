@@ -172,9 +172,12 @@ function Export-Stashes {
     Initialize-Directory -Path $targetFolder | Out-Null
 
     $exported = @()
-    foreach ($record in $records | Sort-Object Index -Descending) {
-        $safeName = ($record.Identifier -replace '[{}:@]', '_')
-        $relativePath = Join-Path -Path $relativeFolder -ChildPath "$safeName.patch"
+    $sortedRecords = $records | Sort-Object Index
+    $sequenceNumber = 1
+    foreach ($record in $sortedRecords) {
+        $sequenceLabel = "{0:D3}" -f $sequenceNumber
+        $fileName = "stash_$sequenceLabel.patch"
+        $relativePath = Join-Path -Path $relativeFolder -ChildPath $fileName
         $absolutePath = Join-Path -Path $PatchRoot -ChildPath $relativePath
         $branchName = $null
         if ($record.Message -match '^(?:WIP on|On)\s+([^:]+):') {
@@ -187,8 +190,40 @@ function Export-Stashes {
             if ($LASTEXITCODE -eq 0 -and $commitOutput) {
                 $baseCommit = ($commitOutput | Select-Object -First 1).Trim()
             }
-            git stash show --patch --include-untracked $record.Identifier | Out-File -Encoding ascii -FilePath $absolutePath
-            if ($LASTEXITCODE -ne 0) { throw "Failed to export stash $($record.Identifier)." }
+
+            if (Test-Path -LiteralPath $absolutePath) {
+                Remove-Item -LiteralPath $absolutePath -Force
+            }
+
+            $processStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+            $processStartInfo.FileName = 'git'
+            $processStartInfo.WorkingDirectory = $RepositoryPath
+            $null = $processStartInfo.ArgumentList.Add('stash')
+            $null = $processStartInfo.ArgumentList.Add('show')
+            $null = $processStartInfo.ArgumentList.Add('--patch')
+            $null = $processStartInfo.ArgumentList.Add('--include-untracked')
+            $null = $processStartInfo.ArgumentList.Add('--binary')
+            $null = $processStartInfo.ArgumentList.Add($record.Identifier)
+            $processStartInfo.RedirectStandardOutput = $true
+            $processStartInfo.RedirectStandardError = $true
+            $processStartInfo.UseShellExecute = $false
+
+            $process = [System.Diagnostics.Process]::Start($processStartInfo)
+            try {
+                $fileStream = [System.IO.FileStream]::new($absolutePath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                try {
+                    $process.StandardOutput.BaseStream.CopyTo($fileStream)
+                }
+                finally {
+                    $fileStream.Dispose()
+                }
+                $stderr = $process.StandardError.ReadToEnd()
+                $process.WaitForExit()
+                if ($process.ExitCode -ne 0) { throw "Failed to export stash $($record.Identifier). Git exited with code $($process.ExitCode). stderr: $stderr" }
+            }
+            finally {
+                if ($process) { $process.Dispose() }
+            }
         }
         finally {
             Pop-Location
@@ -201,6 +236,7 @@ function Export-Stashes {
             branchName = $branchName
             commitId   = $baseCommit
         }
+        $sequenceNumber++
     }
     return $exported
 }

@@ -10,7 +10,6 @@ param(
     [switch]$SkipWorkingTree,
     [switch]$SkipStashes,
     [switch]$SkipFiles,
-    [switch]$SkipBackup,
     [bool]$Resume = $true,
     [ValidateSet('Skip', 'Replace')]
     [string]$WhenExists = 'Skip'
@@ -18,6 +17,129 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$script:CurrentLogTarget = $null
+$script:RemoteNameCache = @{}
+
+function Add-LogEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        $Log
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Message)) { return }
+    if ($null -eq $Log) { $Log = $script:CurrentLogTarget }
+    if ($Log -and $Log.PSObject.Methods.Match('Add').Count -gt 0) {
+        $Log.Add($Message)
+    }
+}
+
+function Invoke-WithSuppressedProgress {
+    param([Parameter(Mandatory = $true)][scriptblock]$Action)
+
+    $previous = $ProgressPreference
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        & $Action
+    }
+    finally {
+        $ProgressPreference = $previous
+    }
+}
+
+function Move-PathWithTimestamp {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+
+    $parent = Split-Path -Path $Path -Parent
+    $leaf = Split-Path -Path $Path -Leaf
+    $timestamp = Get-Date -Format 'yyyyMMddHHmmss'
+    $candidateLeaf = "${leaf}_${timestamp}"
+    $destination = if ($parent) {
+        Join-Path -Path $parent -ChildPath $candidateLeaf
+    }
+    else {
+        $candidateLeaf
+    }
+
+    $suffix = 1
+    while (Test-Path -LiteralPath $destination) {
+        $candidateLeaf = "${leaf}_${timestamp}_${suffix}"
+        $destination = if ($parent) {
+            Join-Path -Path $parent -ChildPath $candidateLeaf
+        }
+        else {
+            $candidateLeaf
+        }
+        $suffix++
+    }
+
+    Move-Item -LiteralPath $Path -Destination $destination -Force
+    return $destination
+}
+
+function Get-RepositoryPrimaryRemote {
+    param([Parameter(Mandatory = $true)][string]$RepositoryPath)
+
+    $normalized = ([System.IO.Path]::GetFullPath($RepositoryPath)).ToLowerInvariant()
+    if ($script:RemoteNameCache.ContainsKey($normalized)) {
+        return $script:RemoteNameCache[$normalized]
+    }
+
+    try {
+        $remotes = Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('remote')
+        if ($remotes) {
+            $remote = ($remotes | Select-Object -First 1).Trim()
+            if ($remote) {
+                $script:RemoteNameCache[$normalized] = $remote
+                return $remote
+            }
+        }
+    }
+    catch {
+    Write-Verbose "Falling back to default remote name 'origin' for ${RepositoryPath}: $($_.Exception.Message)"
+    }
+
+    $script:RemoteNameCache[$normalized] = 'origin'
+    return 'origin'
+}
+
+function Invoke-GitContextFetch {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryPath,
+        [string]$CommitId,
+        [string]$BranchName,
+        [string]$ContextLabel
+    )
+
+    $remote = Get-RepositoryPrimaryRemote -RepositoryPath $RepositoryPath
+    $fetched = $false
+
+    if ($BranchName) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('fetch', '--no-tags', $remote, $BranchName) | Out-Null
+            Write-Verbose "Fetched branch $BranchName from $remote for $ContextLabel."
+            $fetched = $true
+        }
+        catch {
+            Write-Verbose "Fetch of branch $BranchName from $remote for $ContextLabel failed: $($_.Exception.Message)"
+        }
+    }
+
+    if (-not $fetched -and $CommitId) {
+        try {
+            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('fetch', '--no-tags', $remote, $CommitId) | Out-Null
+            Write-Verbose "Fetched commit $CommitId from $remote for $ContextLabel."
+            $fetched = $true
+        }
+        catch {
+            Write-Verbose "Fetch of commit $CommitId from $remote for $ContextLabel failed: $($_.Exception.Message)"
+        }
+    }
+
+    return $fetched
+}
 
 function Resolve-BundleTargets {
     param([string]$Root)
@@ -166,11 +288,12 @@ function New-GitCacheMirror {
 
     Initialize-Directory -Path (Split-Path -Path $mirrorFolder -Parent) | Out-Null
     Write-Host "Seeding Git cache mirror at $mirrorFolder"
-
-    git clone --mirror $RemoteUrl $mirrorFolder
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Failed to seed Git cache mirror for '$RepositoryName'."
-        Remove-Item -LiteralPath $mirrorFolder -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        Invoke-GitCommand -RepositoryPath (Split-Path -Path $mirrorFolder -Parent) -Arguments @('clone', '--mirror', $RemoteUrl, $mirrorFolder) | Out-Null
+    }
+    catch {
+    Write-Warning "Failed to seed Git cache mirror for '$RepositoryName'."
+    Invoke-WithSuppressedProgress { Remove-Item -LiteralPath $mirrorFolder -Recurse -Force -ErrorAction SilentlyContinue }
         return $null
     }
 
@@ -182,15 +305,11 @@ function Update-GitCacheMirror {
 
     if (-not $MirrorPath -or -not (Test-Path -LiteralPath $MirrorPath)) { return $null }
 
-    Push-Location -LiteralPath $MirrorPath
     try {
-        git remote update
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Failed to update Git cache mirror at '$MirrorPath'."
-        }
+        Invoke-GitCommand -RepositoryPath $MirrorPath -Arguments @('remote', 'update') | Out-Null
     }
-    finally {
-        Pop-Location
+    catch {
+        Write-Warning "Failed to update Git cache mirror at '$MirrorPath'."
     }
 
     return (Resolve-Path -LiteralPath $MirrorPath).Path
@@ -279,16 +398,57 @@ function Initialize-Directory {
 }
 
 function Invoke-GitCommand {
-    param([string]$RepositoryPath, [string[]]$Arguments)
+    param(
+        [string]$RepositoryPath,
+        [string[]]$Arguments,
+        $Log = $null
+    )
+
+    $formattedArgs = $Arguments | ForEach-Object {
+        if ($_ -match '\s') { '"' + $_.Replace('"', '`"') + '"' } else { $_ }
+    }
+    $commandText = "git " + ($formattedArgs -join ' ')
+    $displayPath = if ($RepositoryPath) { $RepositoryPath } else { (Get-Location).ProviderPath }
+    Add-LogEntry -Log $Log -Message "CMD START: [$displayPath] $commandText"
 
     Push-Location -LiteralPath $RepositoryPath
     try {
         $output = git @Arguments
-        if ($LASTEXITCODE -ne 0) { throw "Git command failed: git $($Arguments -join ' ')" }
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0) {
+            Add-LogEntry -Log $Log -Message "CMD FAIL ($exitCode): [$displayPath] $commandText"
+            throw "Git command failed (exit $exitCode): git $($formattedArgs -join ' ')"
+        }
+
+        if ($output) {
+            foreach ($line in $output) {
+                Add-LogEntry -Log $Log -Message "CMD OUT: $line"
+            }
+        }
+
+        Add-LogEntry -Log $Log -Message "CMD END: [$displayPath] $commandText (exit 0)"
         return $output
     }
     finally {
         Pop-Location
+    }
+}
+
+function Restore-WorkingTreeState {
+    param([Parameter(Mandatory = $true)][string]$RepositoryPath)
+
+    try {
+        Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('reset', '--hard', 'HEAD') | Out-Null
+    }
+    catch {
+        Write-Warning "Failed to reset working tree at '$RepositoryPath': $($_.Exception.Message)"
+    }
+
+    try {
+        Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('clean', '-fd') | Out-Null
+    }
+    catch {
+        Write-Warning "Failed to clean working tree at '$RepositoryPath': $($_.Exception.Message)"
     }
 }
 
@@ -324,26 +484,44 @@ function Enter-PatchContext {
     }
 
     if ($CommitId) {
-        try {
-            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $CommitId) | Out-Null
-            $state.Changed = $true
-            if ($ContextLabel) { Write-Verbose "Checked out commit $CommitId for $ContextLabel." }
-            return $state
-        }
-        catch {
-            Write-Warning "Unable to checkout commit '$CommitId' for ${ContextLabel}: $($_.Exception.Message)"
+        $attemptedFetch = $false
+        while ($true) {
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $CommitId) | Out-Null
+                $state.Changed = $true
+                if ($ContextLabel) { Write-Verbose "Checked out commit $CommitId for $ContextLabel." }
+                return $state
+            }
+            catch {
+                if (-not $attemptedFetch) {
+                    $attemptedFetch = $true
+                    $fetched = Invoke-GitContextFetch -RepositoryPath $RepositoryPath -CommitId $CommitId -BranchName $BranchName -ContextLabel $ContextLabel
+                    if ($fetched) { continue }
+                }
+                Write-Warning "Unable to checkout commit '$CommitId' for ${ContextLabel}: $($_.Exception.Message)"
+                break
+            }
         }
     }
 
     if ($BranchName) {
-        try {
-            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $BranchName) | Out-Null
-            $state.Changed = $true
-            if ($ContextLabel) { Write-Verbose "Checked out branch $BranchName for $ContextLabel." }
-            return $state
-        }
-        catch {
-            Write-Warning "Unable to checkout branch '$BranchName' for ${ContextLabel}: $($_.Exception.Message)"
+        $attemptedFetch = $false
+        while ($true) {
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $BranchName) | Out-Null
+                $state.Changed = $true
+                if ($ContextLabel) { Write-Verbose "Checked out branch $BranchName for $ContextLabel." }
+                return $state
+            }
+            catch {
+                if (-not $attemptedFetch) {
+                    $attemptedFetch = $true
+                    $fetched = Invoke-GitContextFetch -RepositoryPath $RepositoryPath -CommitId $CommitId -BranchName $BranchName -ContextLabel $ContextLabel
+                    if ($fetched) { continue }
+                }
+                Write-Warning "Unable to checkout branch '$BranchName' for ${ContextLabel}: $($_.Exception.Message)"
+                break
+            }
         }
     }
 
@@ -387,7 +565,8 @@ function Initialize-Repository {
         $Bundle,
         [string]$TargetPath,
         [switch]$SkipClone,
-        [string]$MirrorPath
+        [string]$MirrorPath,
+        $Log = $null
     )
 
     if (Test-Path -LiteralPath $TargetPath) {
@@ -402,23 +581,18 @@ function Initialize-Repository {
     $remoteUrl = $Bundle.Metadata.repositoryUrl
 
     if ($MirrorPath) {
-        Write-Host "Cloning from mirror $MirrorPath to $TargetPath"
-        git clone $MirrorPath $TargetPath
-        if ($LASTEXITCODE -ne 0) { throw "Git clone failed for mirror '$MirrorPath'." }
+        $cloneMessage = "Cloning from mirror $MirrorPath to $TargetPath"
+        Write-Host $cloneMessage
+        Add-LogEntry -Log $Log -Message $cloneMessage
+        Invoke-GitCommand -RepositoryPath $parent -Arguments @('clone', $MirrorPath, $TargetPath) -Log $Log | Out-Null
 
-        Push-Location -LiteralPath $TargetPath
-        try {
-            git remote set-url $remoteName $remoteUrl
-            if ($LASTEXITCODE -ne 0) { throw "Failed to set remote '$remoteName' to '$remoteUrl'." }
-        }
-        finally {
-            Pop-Location
-        }
+        Invoke-GitCommand -RepositoryPath $TargetPath -Arguments @('remote', 'set-url', $remoteName, $remoteUrl) -Log $Log | Out-Null
     }
     else {
-        Write-Host "Cloning $remoteUrl to $TargetPath"
-        git clone $remoteUrl $TargetPath
-        if ($LASTEXITCODE -ne 0) { throw "Git clone failed for '$remoteUrl'." }
+        $cloneMessage = "Cloning $remoteUrl to $TargetPath"
+        Write-Host $cloneMessage
+        Add-LogEntry -Log $Log -Message $cloneMessage
+        Invoke-GitCommand -RepositoryPath $parent -Arguments @('clone', $remoteUrl, $TargetPath) -Log $Log | Out-Null
     }
 
     return [System.IO.Path]::GetFullPath($TargetPath)
@@ -479,26 +653,41 @@ function Invoke-GitPatch {
 
     Push-Location -LiteralPath $RepositoryPath
     try {
+        $cmdDirect = "git apply --whitespace=nowarn $PatchPath"
+        Add-LogEntry -Message "CMD START: [$RepositoryPath] $cmdDirect"
         git apply --whitespace=nowarn $PatchPath | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -eq 0) {
+            Add-LogEntry -Message "CMD END: [$RepositoryPath] $cmdDirect (exit 0)"
             $result.Applied = $true
             $result.Strategy = 'direct'
             return $result
         }
+        Add-LogEntry -Message "CMD FAIL ($exitCode): [$RepositoryPath] $cmdDirect"
 
+        $cmdThreeWay = "git apply --whitespace=nowarn --3way $PatchPath"
+        Add-LogEntry -Message "CMD START: [$RepositoryPath] $cmdThreeWay"
         git apply --whitespace=nowarn --3way $PatchPath | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -eq 0) {
+            Add-LogEntry -Message "CMD END: [$RepositoryPath] $cmdThreeWay (exit 0)"
             $result.Applied = $true
             $result.Strategy = '3-way'
             return $result
         }
+        Add-LogEntry -Message "CMD FAIL ($exitCode): [$RepositoryPath] $cmdThreeWay"
 
+        $cmdCheck = "git apply --reverse --check $PatchPath"
+        Add-LogEntry -Message "CMD START: [$RepositoryPath] $cmdCheck"
         git apply --reverse --check $PatchPath | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -eq 0) {
+            Add-LogEntry -Message "CMD END: [$RepositoryPath] $cmdCheck (exit 0)"
             $result.AlreadyApplied = $true
             Write-Verbose "Patch already present for $Context; skipping."
             return $result
         }
+        Add-LogEntry -Message "CMD FAIL ($exitCode): [$RepositoryPath] $cmdCheck"
 
         throw "Failed to apply $Context from '$PatchPath'."
     }
@@ -766,7 +955,11 @@ function Restore-GitTimestampEnvironment {
 }
 
 function Invoke-StashRestore {
-    param([string]$RepositoryPath, $Bundle)
+    param(
+        [string]$RepositoryPath,
+        $Bundle,
+        $Log
+    )
 
     $stashes = @($Bundle.Metadata.stashes)
     if (-not $stashes -or $stashes.Count -eq 0) { return [pscustomobject]@{ Restored = 0; Failures = @() } }
@@ -779,9 +972,12 @@ function Invoke-StashRestore {
     $restored = 0
     $failures = [System.Collections.Generic.List[string]]::new()
 
-    Push-Location -LiteralPath $RepositoryPath
-    try {
-        foreach ($stash in $ordered) {
+    foreach ($stash in $ordered) {
+            $identifier = if ($stash.identifier) { [string]$stash.identifier } else { $null }
+            $patchPath = if ($stash.patchPath) { [string]$stash.patchPath } else { $null }
+            $stashLabel = if ($identifier -and $patchPath) { "$identifier ($patchPath)" } elseif ($identifier) { $identifier } elseif ($patchPath) { $patchPath } else { 'stash' }
+            Add-LogEntry -Log $Log -Message "Stash restore starting: $stashLabel"
+            Write-Host "[stash] starting: $stashLabel"
             $absolute = Get-PatchPath -Bundle $Bundle -RelativePath $stash.patchPath
             $snapshot = $null
             $contextLabel = "stash '$($stash.patchPath)'"
@@ -791,47 +987,35 @@ function Invoke-StashRestore {
                 $patchResult = Invoke-GitPatch -RepositoryPath $RepositoryPath -PatchPath $absolute -Context "stash patch '$($stash.patchPath)'"
                 if ($patchResult.AlreadyApplied) {
                     Write-Verbose "Stash patch '$($stash.patchPath)' already present; continuing."
+                    Add-LogEntry -Log $Log -Message "Stash restore skipped (already present): $stashLabel"
+                    Write-Host "[stash] already present: $stashLabel"
                 }
 
                 if ($stash.createdOn) { $snapshot = Set-GitTimestampEnvironment -Timestamp $stash.createdOn }
-                git stash push --include-untracked -m ($stash.message ?? 'Restored stash') | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "Failed to recreate stash for '$($stash.patchPath)' (exit code $LASTEXITCODE)." }
+                $stashMessage = if ($stash.message) { [string]$stash.message } else { 'Restored stash' }
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('stash', 'push', '--include-untracked', '-m', $stashMessage) -Log $Log | Out-Null
                 $restored++
+                Add-LogEntry -Log $Log -Message "Stash restore succeeded: $stashLabel"
+                Write-Host "[stash] succeeded: $stashLabel"
             }
             catch {
                 $failureMessage = "Failed to restore stash '$($stash.patchPath)' from '$absolute': $($_.Exception.Message)"
                 Write-Warning $failureMessage
                 $failures.Add($failureMessage)
+                Add-LogEntry -Log $Log -Message "Stash restore failed: $stashLabel"
+                Write-Warning "[stash] failed: $stashLabel"
+                Restore-WorkingTreeState -RepositoryPath $RepositoryPath
             }
             finally {
                 if ($snapshot) { Restore-GitTimestampEnvironment -Snapshot $snapshot }
                 Exit-PatchContext -RepositoryPath $RepositoryPath -State $state -ContextLabel $contextLabel
             }
-        }
-    }
-    finally {
-        Pop-Location
     }
 
     return [pscustomobject]@{
         Restored = $restored
         Failures = $failures
     }
-}
-
-function New-RepositoryBackup {
-    param([string]$RepositoryPath, [string]$BundleRoot)
-
-    if (-not (Test-Path -LiteralPath $RepositoryPath)) { return $null }
-
-    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $backupRoot = Join-Path -Path $BundleRoot -ChildPath 'backups'
-    Initialize-Directory -Path $backupRoot | Out-Null
-    $repoName = Split-Path -Path $RepositoryPath -Leaf
-    $backupPath = Join-Path -Path $backupRoot -ChildPath "$repoName-$timestamp"
-
-    Copy-Item -LiteralPath $RepositoryPath -Destination $backupPath -Recurse -Force
-    return $backupPath
 }
 
 function Invoke-BundleImport {
@@ -843,8 +1027,7 @@ function Invoke-BundleImport {
         [switch]$SkipCleanCheck,
         [switch]$SkipWorkingTree,
         [switch]$SkipStashes,
-        [switch]$SkipFiles,
-        [switch]$SkipBackup
+        [switch]$SkipFiles
     )
 
     $bundleLogFolder = Join-Path -Path $Bundle.BundlePath -ChildPath 'logs'
@@ -856,11 +1039,12 @@ function Invoke-BundleImport {
     $bundleLogWriter = $null
     $logFanout = New-ImportLogFanout
     $result = $null
-    $backupPath = $null
     $patchApplied = $false
     $filesRestored = 0
     $stashesRestored = 0
+    $stashFailureMessages = @()
     $stashResult = $null
+    $previousLogTarget = $script:CurrentLogTarget
 
     try {
         $bundleHeading = "Import started at $(Get-Date -Format o)"
@@ -868,8 +1052,9 @@ function Invoke-BundleImport {
         if ($bundleLogWriter) { $logFanout.AddTarget($bundleLogWriter) }
 
         $logFanout.Add("Bundle: $($Bundle.BundlePath)")
+        $script:CurrentLogTarget = $logFanout
 
-        $repoPath = Initialize-Repository -Bundle $Bundle -TargetPath $TargetPath -SkipClone:$SkipClone -MirrorPath $MirrorPath
+    $repoPath = Initialize-Repository -Bundle $Bundle -TargetPath $TargetPath -SkipClone:$SkipClone -MirrorPath $MirrorPath -Log $logFanout
 
         if ($MirrorPath) {
             $logFanout.Add("Mirror used: $MirrorPath")
@@ -893,19 +1078,15 @@ function Invoke-BundleImport {
             $logFanout.Add('Working tree verified clean.')
         }
 
-        if (-not $SkipBackup) {
-            $backupPath = New-RepositoryBackup -RepositoryPath $repoPath -BundleRoot $Bundle.BundlePath
-            if ($backupPath) { $logFanout.Add("Backup created at $backupPath") }
-        }
-
         if (-not $SkipStashes) {
-            $stashResult = Invoke-StashRestore -RepositoryPath $repoPath -Bundle $Bundle
+            $stashResult = Invoke-StashRestore -RepositoryPath $repoPath -Bundle $Bundle -Log $logFanout
             if ($stashResult -is [System.Array]) {
                 $stashResult = $stashResult | Select-Object -Last 1
             }
             $stashesRestored = $stashResult.Restored
             if ($stashesRestored -gt 0) { $logFanout.Add("Stashes recreated: $stashesRestored") }
-            foreach ($failure in $stashResult.Failures) {
+            $stashFailureMessages = @($stashResult.Failures | Where-Object { $_ })
+            foreach ($failure in $stashFailureMessages) {
                 $logFanout.Add("Warning: $failure")
             }
         }
@@ -934,11 +1115,10 @@ function Invoke-BundleImport {
         $result = [pscustomobject]@{
             Repository      = $Bundle.Metadata.repositoryName
             TargetPath      = $repoPath
-            BackupPath      = $backupPath
             PatchApplied    = $patchApplied
             FilesRestored   = $filesRestored
             StashesRestored = $stashesRestored
-            StashFailures   = if ($null -ne $stashResult) { @($stashResult.Failures) } else { @() }
+            StashFailures   = $stashFailureMessages
             LogPath         = $bundleLogPath
             RepositoryLog   = $repoLogPath
             Error           = $null
@@ -957,6 +1137,7 @@ function Invoke-BundleImport {
         throw
     }
     finally {
+        $script:CurrentLogTarget = $previousLogTarget
         $logFanout.Dispose()
     }
 
@@ -981,22 +1162,31 @@ foreach ($folder in $bundleFolders) {
         $statusInfo = Read-BundleStatus -Bundle $bundle
 
         if ($statusInfo -and $statusInfo.status -eq 'failure' -and $statusInfo.targetPath -and [System.String]::Equals($statusInfo.targetPath, $targetPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $targetPath)) {
-            Write-Host "Detected previous failed restore; removing $targetPath"
+            Write-Host "Detected previous failed restore; archiving $targetPath"
             try {
-                Remove-Item -LiteralPath $targetPath -Recurse -Force -ErrorAction Stop
+                $archivedPath = Move-PathWithTimestamp -Path $targetPath
+                if ($archivedPath) {
+                    Write-Host "Archived previous restore to $archivedPath"
+                }
             }
             catch {
-                Write-Warning "Failed to remove '$targetPath' prior to retry: $($_.Exception.Message)"
+                Write-Warning "Failed to archive '$targetPath' prior to retry: $($_.Exception.Message)"
             }
         }
 
         if ($WhenExists -eq 'Replace' -and (Test-Path -LiteralPath $targetPath)) {
             Write-Host "Replacing existing repository at $targetPath"
             try {
-                Remove-Item -LiteralPath $targetPath -Recurse -Force -ErrorAction Stop
+                $archivedPath = Move-PathWithTimestamp -Path $targetPath
+                if ($archivedPath) {
+                    Write-Host "Archived existing repository to $archivedPath"
+                }
+                else {
+                    throw "Archive target path could not be determined."
+                }
             }
             catch {
-                throw "Unable to remove existing repository at '$targetPath': $($_.Exception.Message)"
+                throw "Unable to archive existing repository at '$targetPath': $($_.Exception.Message)"
             }
         }
 
@@ -1005,7 +1195,6 @@ foreach ($folder in $bundleFolders) {
             $summary += [pscustomobject]@{
                 Repository      = $bundle.Metadata.repositoryName
                 TargetPath      = $targetPath
-                BackupPath      = $null
                 PatchApplied    = $false
                 FilesRestored   = 0
                 StashesRestored = 0
@@ -1028,7 +1217,7 @@ foreach ($folder in $bundleFolders) {
             if ($updatedPath) { $mirrorPath = $updatedPath }
         }
 
-        $result = Invoke-BundleImport -Bundle $bundle -TargetPath $targetPath -MirrorPath $mirrorPath -SkipClone:$SkipClone -SkipCleanCheck:$SkipCleanCheck -SkipWorkingTree:$SkipWorkingTree -SkipStashes:$SkipStashes -SkipFiles:$SkipFiles -SkipBackup:$SkipBackup
+    $result = Invoke-BundleImport -Bundle $bundle -TargetPath $targetPath -MirrorPath $mirrorPath -SkipClone:$SkipClone -SkipCleanCheck:$SkipCleanCheck -SkipWorkingTree:$SkipWorkingTree -SkipStashes:$SkipStashes -SkipFiles:$SkipFiles
         if ($result -is [System.Array]) {
             $result = $result | Select-Object -Last 1
         }
@@ -1054,7 +1243,6 @@ foreach ($folder in $bundleFolders) {
         $summary += [pscustomobject]@{
             Repository      = Split-Path -Path $folder -Leaf
             TargetPath      = $null
-            BackupPath      = $null
             PatchApplied    = $false
             FilesRestored   = 0
             StashesRestored = 0
@@ -1091,8 +1279,13 @@ foreach ($item in $summary) {
         if ($item.RepositoryLog) {
             Write-Host "   Log: $($item.RepositoryLog)"
         }
-        if ($item.StashFailures -and $item.StashFailures.Count -gt 0) {
-            foreach ($warning in $item.StashFailures) {
+        $stashWarnings = @()
+        if ($item.PSObject.Properties.Match('StashFailures').Count -gt 0 -and $null -ne $item.StashFailures) {
+            $stashWarnings = @($item.StashFailures | Where-Object { $_ })
+        }
+
+        if ($stashWarnings.Count -gt 0) {
+            foreach ($warning in $stashWarnings) {
                 Write-Host "   Warning: $warning"
             }
         }

@@ -89,17 +89,17 @@ Restore will:
 - Apply the working tree patch
 - Copy untracked/ignored files (unless skipped)
 - Recreate stashes in chronological order, preserving timestamps when available
-- Create a backup of the cloned repo under `<bundle>/backups/` unless `-SkipBackup` is specified
-- Write a repository-side log at `<restored repo>/logs/git-sync/import.log` for quick inspection after import
+- Write import activity logs to `<bundle>/logs/import.log` and `<bundle>/logs/repository/import.log`
 - Reset the freshly cloned repository to the recorded branch/commit before replaying working tree changes
 - Persist a status file at `<bundle>/logs/import-status.json` summarizing the last restore outcome so `-Resume` can skip already-imported bundles and failed runs are automatically cleaned up before retrying
+- Archive any pre-existing target directory (whether from a failed restore or when `-WhenExists Replace` is specified) by renaming it to `<name>_<timestamp>` before starting a new import
 
 ## Additional Notes
 - `backup.ps1` defaults to remote name `origin` when not provided.
 - `backup.ps1` accepts `-RepositoryRoot` to auto-discover top-level directories that contain a `.git` folder; combine with `-RepositoryPath` when you need to mix explicit and discovered repos.
 - `backup.ps1` can narrow ignored content using `-IgnoredIncludePattern` to copy only the ignored paths you specify.
 - `restore.ps1` skips bundles that already restored successfully by default; pass `-Resume:$false` to force re-importing everything.
-- `restore.ps1` automatically deletes leftover repositories from failed restores and honors `-WhenExists Replace` when you want to forcefully rebuild even if a directory is present.
+- `restore.ps1` automatically archives leftover repositories from failed restores (and when `-WhenExists Replace` is used) by renaming the existing folder with a timestamp, preserving the previous state for inspection.
 - `restore.ps1` captures the branch and commit for both the working tree diff and every stash; during restore it temporarily checks out that recorded context before applying each patch to minimize conflicts.
 - `restore.ps1` can seed clones from a local Git cache via `-GitCacheRoot` (defaults to `%TEMP%\git-sync-cache`); when a cache is missing it creates a bare mirror automatically, refreshes existing mirrors, and then repoints the restored remote to the original URL. Mirror locations embedded in `metadata.json` are also honored.
 - Both scripts rely entirely on bundle metadata and command-line parameters—there is no config file support.
