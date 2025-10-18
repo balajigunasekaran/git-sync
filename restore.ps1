@@ -369,41 +369,117 @@ function Sync-RepositoryState {
     $headCommit = $Bundle.Metadata.headCommit
     $branchName = Get-BundleBranchName -Bundle $Bundle
     $remoteName = if ($Bundle.Metadata.remoteName) { $Bundle.Metadata.remoteName } else { 'origin' }
+    $defaultBranch = if ($Bundle.Metadata.defaultBranch) { [string]$Bundle.Metadata.defaultBranch } else { $null }
 
     Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('fetch', '--all', '--prune') | Out-Null
     if ($Log) { $Log.Add('Fetched remote updates.') }
 
     $checkoutPerformed = $false
+    $commitCheckedOut = $false
+
     if ($headCommit) {
-        Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $headCommit) | Out-Null
-        if ($Log) { $Log.Add("Checked out recorded commit $headCommit") }
-        $checkoutPerformed = $true
+        $attemptedFetch = $false
+        while (-not $commitCheckedOut) {
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '--detach', $headCommit) | Out-Null
+                if ($Log) { $Log.Add("Checked out recorded commit $headCommit") }
+                $commitCheckedOut = $true
+                $checkoutPerformed = $true
+            }
+            catch {
+                if (-not $attemptedFetch) {
+                    $attemptedFetch = $true
+                    $fetched = Invoke-GitContextFetch -RepositoryPath $RepositoryPath -CommitId $headCommit -BranchName $branchName -ContextLabel 'recorded commit'
+                    if ($fetched) { continue }
+                }
 
-        if ($branchName) {
-            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('branch', '-f', $branchName, $headCommit) | Out-Null
-            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $branchName) | Out-Null
-            if ($Log) { $Log.Add("Checked out branch $branchName") }
+                $warning = "Unable to checkout recorded commit '$headCommit': $($_.Exception.Message)"
+                Write-Warning $warning
+                if ($Log) { $Log.Add("Warning: $warning") }
+                break
+            }
+        }
+    }
 
+    $branchCheckedOut = $false
+    if ($branchName) {
+        if ($commitCheckedOut) {
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('branch', '-f', $branchName, $headCommit) | Out-Null
+            }
+            catch {
+                $warning = "Unable to fast-forward branch '$branchName' to '$headCommit': $($_.Exception.Message)"
+                Write-Warning $warning
+                if ($Log) { $Log.Add("Warning: $warning") }
+            }
+        }
+
+        $attemptedFetchForBranch = $false
+        while (-not $branchCheckedOut) {
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $branchName) | Out-Null
+                $branchCheckedOut = $true
+                $checkoutPerformed = $true
+                if ($Log) { $Log.Add("Checked out branch $branchName") }
+                break
+            }
+            catch {
+                if (-not $attemptedFetchForBranch) {
+                    $attemptedFetchForBranch = $true
+                    $fetchedBranch = Invoke-GitContextFetch -RepositoryPath $RepositoryPath -CommitId $headCommit -BranchName $branchName -ContextLabel "branch '$branchName'"
+                    if ($fetchedBranch) { continue }
+                }
+
+                try {
+                    Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '-b', $branchName, "$remoteName/$branchName") | Out-Null
+                    $branchCheckedOut = $true
+                    $checkoutPerformed = $true
+                    if ($Log) { $Log.Add("Created branch $branchName from $remoteName/$branchName") }
+                    break
+                }
+                catch {
+                    $warning = "Unable to checkout branch '$branchName': $($_.Exception.Message)"
+                    Write-Warning $warning
+                    if ($Log) { $Log.Add("Warning: $warning") }
+                    break
+                }
+            }
+        }
+
+        if ($branchCheckedOut) {
             try {
                 Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('branch', '--set-upstream-to', "$remoteName/$branchName", $branchName) | Out-Null
             }
             catch {
-                Write-Warning "Unable to set upstream for branch '$branchName': $($_.Exception.Message)"
+                $warning = "Unable to set upstream for branch '$branchName': $($_.Exception.Message)"
+                Write-Warning $warning
                 if ($Log) { $Log.Add("Warning: upstream not set for $branchName") }
             }
         }
     }
-    elseif ($branchName) {
-        try {
-            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $branchName) | Out-Null
-            $checkoutPerformed = $true
-        }
-        catch {
-            Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', '-b', $branchName, "$remoteName/$branchName") | Out-Null
-            $checkoutPerformed = $true
-        }
 
-        if ($Log) { $Log.Add("Checked out branch $branchName") }
+    if (-not $checkoutPerformed -and $defaultBranch -and $defaultBranch -ne $branchName) {
+        $attemptedFetchDefault = $false
+        while (-not $checkoutPerformed) {
+            try {
+                Invoke-GitCommand -RepositoryPath $RepositoryPath -Arguments @('checkout', $defaultBranch) | Out-Null
+                $checkoutPerformed = $true
+                if ($Log) { $Log.Add("Checked out fallback branch $defaultBranch") }
+                break
+            }
+            catch {
+                if (-not $attemptedFetchDefault) {
+                    $attemptedFetchDefault = $true
+                    $fetchedDefault = Invoke-GitContextFetch -RepositoryPath $RepositoryPath -CommitId $null -BranchName $defaultBranch -ContextLabel "fallback branch '$defaultBranch'"
+                    if ($fetchedDefault) { continue }
+                }
+
+                $warning = "Unable to checkout fallback branch '$defaultBranch': $($_.Exception.Message)"
+                Write-Warning $warning
+                if ($Log) { $Log.Add("Warning: $warning") }
+                break
+            }
+        }
     }
 
     if (-not $checkoutPerformed -and $Log) {
